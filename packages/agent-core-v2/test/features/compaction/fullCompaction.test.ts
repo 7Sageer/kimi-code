@@ -329,6 +329,25 @@ describe('compaction cut point', () => {
     expect(cut.summaryPrefix).toHaveLength(2);
     expect(cut.compactedCount).toBe(2);
   });
+
+  it('preserves the latest closed step on multi-step histories without positive usage', () => {
+    const history: Message[] = [
+      createUserMessage('u1'),
+      assistant('a1'),
+      createUserMessage('u2'),
+      assistant('a2', {
+        toolCalls: [{ type: 'function', id: 'c1', name: 'Read', arguments: '{}' }],
+      }),
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'file body' }] },
+    ];
+    const cut = planCompactionCut(history);
+    expect(cut.anchorIndex).toBe(-1);
+    expect(cut.latestUsageIndex).toBe(-1);
+    expect(cut.summaryPrefix).toHaveLength(3);
+    expect(cut.compactedCount).toBe(3);
+    expect(cut.preservedStepCount).toBe(1);
+    expect(cut.toolStubs).toEqual([]);
+  });
 });
 
 describe('FullCompaction', () => {
@@ -3592,55 +3611,83 @@ describe('FullCompaction', () => {
 
       --- This message is a direct task, not part of the above conversation ---
 
-      Do not impose rigid section headings; let the shape follow the task. Write it
-      in the same language the conversation has been using — do not switch to English
-      just because these instructions happen to be in English.
+      Write the summary in the same language the conversation has been using — do not
+      switch to English just because these instructions happen to be in English.
+      Organize it into the six sections below (translate the section headings to match
+      the conversation's language), omitting a section only if it truly has zero items.
 
       Make the summary self-sufficient: the next turn will see only the preserved
       messages (earlier user inputs and, when it fits, the most recent assistant step
       with its tool results kept verbatim after your summary) and this summary — every
       other assistant message, tool call, and tool result above will be gone. Summarize
       everything shown above without guessing beyond it; if a newer step was held back
-      to follow your summary verbatim, you do not see it here. In your own words,
-      preserve what you genuinely need to continue:
+      to follow your summary verbatim, you do not see it here. Preserve all context
+      needed to answer follow-up questions or continue implementation seamlessly:
 
-      - What the latest request is actually asking for: your reading of its intent and
-        any ambiguity you have already resolved — not a re-transcription, since what
-        fits is kept verbatim in the preserved messages. But those kept messages are
-        size-capped, so a long request is truncated there: if the latest request is
-        large (a big paste or file), preserve the parts at risk of being dropped —
-        above all the actual ask. If several requests are in play, say which one governs
-        the next move, and re-quote any still-relevant earlier request that may have
-        scrolled out of the kept messages.
-      - The instructions and constraints currently in force (user preferences,
-        project rules, environment and tooling limits) — condensed to what still
-        matters, keeping decisions you have already settled (what you chose and why)
-        separate from questions still open, so you neither silently reopen a closed
-        choice nor treat an undecided point as decided.
-      - What has actually been done, at high fidelity: keep the exact commands that
-        were run, the exact file paths touched, and whether each succeeded or failed —
-        and the results themselves, not just the commands: the concrete values
-        returned, the key lines or error text, the schema or signature a lookup
-        revealed, since re-running to recover them may be slow or impossible. Keep only
-        the final working version of any code; drop intermediate attempts and
-        already-resolved errors.
-      - What you still don't know: context the next step depends on that this
-        conversation never established — files or paths referenced but not yet read,
-        schemas or APIs assumed but unseen, questions the user has not answered. Name
-        these gaps so the next turn goes and checks them instead of assuming.
-      - The forward plan — and this is the moment to invest in it. Right now you
-        hold more context on this task than you ever will again; the next turn
-        resumes with less, so the plan you commit here is the one it will follow.
-        Give the exact next command or tool call, but don't stop at the next step:
-        set out the remaining sequence to finish, the decisions you have already
-        made for those upcoming steps (so the next turn doesn't reopen them), the
-        obstacles or edge cases you can already foresee and how you mean to handle
-        them, and any work you can commit to now — the exact patch, query, or shape
-        of the final answer you already know you will produce. Anything you settle
-        here is one less thing the next turn must rediscover. Include any required
-        format for the final answer.
+      1. **Goals, Topic Arc & Active Request**:
+         - Trace every distinct goal, sub-task, or topic phase covered across the whole
+           session in chronological order — never drop an earlier topic or its
+           conclusions just because later turns moved on to another area, since the
+           user may return to it or build docs and downstream modules on top of it.
+         - State which earlier requests were completed and which request currently
+           governs the next move, including your reading of its intent and any
+           ambiguity already resolved. Since preserved user messages are size-capped,
+           re-quote or preserve at high fidelity any large request or still-relevant
+           earlier user instruction that may have scrolled out of the kept window.
 
-      This conversation's event log stays on disk and a recovery pointer is appended below this summary automatically, so you need not reproduce long outputs verbatim — keep exact identifiers, key values and error lines, and name anything the next turn should look up.
+      2. **Standing Rules, Constraints, Scope Boundaries & Rejected Approaches**:
+         - Record every user preference, workflow or communication rule (such as
+           required global-progress framing when asking permission, or discuss-and-
+           confirm-before-editing gates), environment/account/browser/tooling rule,
+           and project convention currently in force.
+         - Preserve exact scope boundaries and negative exclusions: exact session,
+           date, or time-window cutoffs; items, sub-projects, or log entries that come
+           from other sessions or must be excluded; resources or topologies that must
+           NOT be modified, right-sized, or collapsed; and known data preconditions or
+           required pre-processing transforms before data can be reused downstream.
+         - Record alternatives, shortcuts, or user hypotheses that were evaluated and
+           ruled out — along with the concrete technical reason, callback dependency,
+           or side effect that would break if that approach were taken.
+
+      3. **Settled Findings, Decisions & Exact Specifications**:
+         - Preserve every technical conclusion, accounting or attribution rule,
+           architecture/fallback logic, and UI/behavior specification settled anywhere
+           in the conversation, keeping settled choices (what was decided and why)
+           strictly separate from open questions so the next turn neither silently
+           reopens a closed decision nor treats an open question as decided.
+         - Whenever a list of configuration keys, environment variables, flags, UI
+           states/labels, or feature behaviors was finalized or pruned, list the
+           complete enumeration explicitly — both what was **kept** and what was
+           **removed, hidden, or converted into fixed constants** (with their exact
+           values or display rules), rather than summarizing vaguely as "cleaned up
+           config" or "aligned behavior".
+
+      4. **Concrete Work Done, Exact Identifiers & Results**:
+         - Keep exact identifiers verbatim: file and script paths, module/class/
+           function/method names, config and env var names, CLI commands and flags,
+           baseline/snippet/issue IDs, device or data-source names, numeric thresholds
+           and time windows, and exact UI copy or label templates.
+         - Record what was actually run or edited, whether each step succeeded or
+           failed, and the concrete values, schemas, signatures, or error lines
+           revealed — keeping only the final working version of code or designs while
+           dropping superseded trial noise.
+
+      5. **Open Gaps & Unverified Claims**:
+         - Name context the next step still lacks that this conversation never
+           established: files referenced but unread, schemas or APIs assumed but
+           unseen, or questions the user has not answered, so the next turn checks
+           them rather than assuming.
+
+      6. **Current State & Forward Plan**:
+         - Right now you hold more context on this task than you ever will again; the
+           plan you commit here is the one the next turn will follow. State the exact
+           state at the compaction boundary, the exact next command, tool call, or
+           reply structure, the remaining sequence to finish, decisions already made
+           for upcoming steps, foreseeable edge cases and how to handle them, and any
+           exact patch, query, or answer structure you can already commit to. Include
+           any required format for the final answer.
+
+      This conversation's event log stays on disk and a recovery pointer is appended below this summary automatically, so you need not reproduce long raw tool outputs verbatim — keep exact identifiers, key values, enumerations, and error lines in the summary, and name anything the next turn should look up.
 
       Your TODO list is re-attached automatically below this summary from its live
       source, so do not transcribe it — copying it wastes space and can contradict the
@@ -3654,11 +3701,14 @@ describe('FullCompaction', () => {
       on it. Likewise, if the code a check covers changed after it passed, mark that
       result as unverified.
 
-      Be concise, and keep the summary proportional to the task: a long multi-step
-      task warrants detail, but a trivial or nearly finished exchange needs only a
-      sentence or two — do not pad it out. Include the critical data, identifiers, and
-      references needed to continue, and omit anything that does not change the next
-      move.
+      Scale the summary's length and density to the true breadth of the conversation:
+      a brief exchange needs only a few lines under the relevant sections, whereas a
+      long multi-topic engineering session warrants a thorough, information-dense
+      handoff (up to several thousand words) so that no standing rule, earlier topic's
+      settled conclusions, negative exclusion, or exact identifier is lost. Cut
+      conversational filler and dead-end trial logs — never prune settled facts,
+      constraints, or specifications just because they do not appear needed for the
+      immediate next command.
 
       Respond with text only. Do not call any tools — you already have everything you
       need in the conversation history.",
@@ -4196,55 +4246,83 @@ describe('FullCompaction', () => {
 
       --- This message is a direct task, not part of the above conversation ---
 
-      Do not impose rigid section headings; let the shape follow the task. Write it
-      in the same language the conversation has been using — do not switch to English
-      just because these instructions happen to be in English.
+      Write the summary in the same language the conversation has been using — do not
+      switch to English just because these instructions happen to be in English.
+      Organize it into the six sections below (translate the section headings to match
+      the conversation's language), omitting a section only if it truly has zero items.
 
       Make the summary self-sufficient: the next turn will see only the preserved
       messages (earlier user inputs and, when it fits, the most recent assistant step
       with its tool results kept verbatim after your summary) and this summary — every
       other assistant message, tool call, and tool result above will be gone. Summarize
       everything shown above without guessing beyond it; if a newer step was held back
-      to follow your summary verbatim, you do not see it here. In your own words,
-      preserve what you genuinely need to continue:
+      to follow your summary verbatim, you do not see it here. Preserve all context
+      needed to answer follow-up questions or continue implementation seamlessly:
 
-      - What the latest request is actually asking for: your reading of its intent and
-        any ambiguity you have already resolved — not a re-transcription, since what
-        fits is kept verbatim in the preserved messages. But those kept messages are
-        size-capped, so a long request is truncated there: if the latest request is
-        large (a big paste or file), preserve the parts at risk of being dropped —
-        above all the actual ask. If several requests are in play, say which one governs
-        the next move, and re-quote any still-relevant earlier request that may have
-        scrolled out of the kept messages.
-      - The instructions and constraints currently in force (user preferences,
-        project rules, environment and tooling limits) — condensed to what still
-        matters, keeping decisions you have already settled (what you chose and why)
-        separate from questions still open, so you neither silently reopen a closed
-        choice nor treat an undecided point as decided.
-      - What has actually been done, at high fidelity: keep the exact commands that
-        were run, the exact file paths touched, and whether each succeeded or failed —
-        and the results themselves, not just the commands: the concrete values
-        returned, the key lines or error text, the schema or signature a lookup
-        revealed, since re-running to recover them may be slow or impossible. Keep only
-        the final working version of any code; drop intermediate attempts and
-        already-resolved errors.
-      - What you still don't know: context the next step depends on that this
-        conversation never established — files or paths referenced but not yet read,
-        schemas or APIs assumed but unseen, questions the user has not answered. Name
-        these gaps so the next turn goes and checks them instead of assuming.
-      - The forward plan — and this is the moment to invest in it. Right now you
-        hold more context on this task than you ever will again; the next turn
-        resumes with less, so the plan you commit here is the one it will follow.
-        Give the exact next command or tool call, but don't stop at the next step:
-        set out the remaining sequence to finish, the decisions you have already
-        made for those upcoming steps (so the next turn doesn't reopen them), the
-        obstacles or edge cases you can already foresee and how you mean to handle
-        them, and any work you can commit to now — the exact patch, query, or shape
-        of the final answer you already know you will produce. Anything you settle
-        here is one less thing the next turn must rediscover. Include any required
-        format for the final answer.
+      1. **Goals, Topic Arc & Active Request**:
+         - Trace every distinct goal, sub-task, or topic phase covered across the whole
+           session in chronological order — never drop an earlier topic or its
+           conclusions just because later turns moved on to another area, since the
+           user may return to it or build docs and downstream modules on top of it.
+         - State which earlier requests were completed and which request currently
+           governs the next move, including your reading of its intent and any
+           ambiguity already resolved. Since preserved user messages are size-capped,
+           re-quote or preserve at high fidelity any large request or still-relevant
+           earlier user instruction that may have scrolled out of the kept window.
 
-      This conversation's event log stays on disk and a recovery pointer is appended below this summary automatically, so you need not reproduce long outputs verbatim — keep exact identifiers, key values and error lines, and name anything the next turn should look up.
+      2. **Standing Rules, Constraints, Scope Boundaries & Rejected Approaches**:
+         - Record every user preference, workflow or communication rule (such as
+           required global-progress framing when asking permission, or discuss-and-
+           confirm-before-editing gates), environment/account/browser/tooling rule,
+           and project convention currently in force.
+         - Preserve exact scope boundaries and negative exclusions: exact session,
+           date, or time-window cutoffs; items, sub-projects, or log entries that come
+           from other sessions or must be excluded; resources or topologies that must
+           NOT be modified, right-sized, or collapsed; and known data preconditions or
+           required pre-processing transforms before data can be reused downstream.
+         - Record alternatives, shortcuts, or user hypotheses that were evaluated and
+           ruled out — along with the concrete technical reason, callback dependency,
+           or side effect that would break if that approach were taken.
+
+      3. **Settled Findings, Decisions & Exact Specifications**:
+         - Preserve every technical conclusion, accounting or attribution rule,
+           architecture/fallback logic, and UI/behavior specification settled anywhere
+           in the conversation, keeping settled choices (what was decided and why)
+           strictly separate from open questions so the next turn neither silently
+           reopens a closed decision nor treats an open question as decided.
+         - Whenever a list of configuration keys, environment variables, flags, UI
+           states/labels, or feature behaviors was finalized or pruned, list the
+           complete enumeration explicitly — both what was **kept** and what was
+           **removed, hidden, or converted into fixed constants** (with their exact
+           values or display rules), rather than summarizing vaguely as "cleaned up
+           config" or "aligned behavior".
+
+      4. **Concrete Work Done, Exact Identifiers & Results**:
+         - Keep exact identifiers verbatim: file and script paths, module/class/
+           function/method names, config and env var names, CLI commands and flags,
+           baseline/snippet/issue IDs, device or data-source names, numeric thresholds
+           and time windows, and exact UI copy or label templates.
+         - Record what was actually run or edited, whether each step succeeded or
+           failed, and the concrete values, schemas, signatures, or error lines
+           revealed — keeping only the final working version of code or designs while
+           dropping superseded trial noise.
+
+      5. **Open Gaps & Unverified Claims**:
+         - Name context the next step still lacks that this conversation never
+           established: files referenced but unread, schemas or APIs assumed but
+           unseen, or questions the user has not answered, so the next turn checks
+           them rather than assuming.
+
+      6. **Current State & Forward Plan**:
+         - Right now you hold more context on this task than you ever will again; the
+           plan you commit here is the one the next turn will follow. State the exact
+           state at the compaction boundary, the exact next command, tool call, or
+           reply structure, the remaining sequence to finish, decisions already made
+           for upcoming steps, foreseeable edge cases and how to handle them, and any
+           exact patch, query, or answer structure you can already commit to. Include
+           any required format for the final answer.
+
+      This conversation's event log stays on disk and a recovery pointer is appended below this summary automatically, so you need not reproduce long raw tool outputs verbatim — keep exact identifiers, key values, enumerations, and error lines in the summary, and name anything the next turn should look up.
 
       Your TODO list is re-attached automatically below this summary from its live
       source, so do not transcribe it — copying it wastes space and can contradict the
@@ -4258,11 +4336,14 @@ describe('FullCompaction', () => {
       on it. Likewise, if the code a check covers changed after it passed, mark that
       result as unverified.
 
-      Be concise, and keep the summary proportional to the task: a long multi-step
-      task warrants detail, but a trivial or nearly finished exchange needs only a
-      sentence or two — do not pad it out. Include the critical data, identifiers, and
-      references needed to continue, and omit anything that does not change the next
-      move.
+      Scale the summary's length and density to the true breadth of the conversation:
+      a brief exchange needs only a few lines under the relevant sections, whereas a
+      long multi-topic engineering session warrants a thorough, information-dense
+      handoff (up to several thousand words) so that no standing rule, earlier topic's
+      settled conclusions, negative exclusion, or exact identifier is lost. Cut
+      conversational filler and dead-end trial logs — never prune settled facts,
+      constraints, or specifications just because they do not appear needed for the
+      immediate next command.
 
       Respond with text only. Do not call any tools — you already have everything you
       need in the conversation history.",
@@ -4275,55 +4356,83 @@ describe('FullCompaction', () => {
 
       --- This message is a direct task, not part of the above conversation ---
 
-      Do not impose rigid section headings; let the shape follow the task. Write it
-      in the same language the conversation has been using — do not switch to English
-      just because these instructions happen to be in English.
+      Write the summary in the same language the conversation has been using — do not
+      switch to English just because these instructions happen to be in English.
+      Organize it into the six sections below (translate the section headings to match
+      the conversation's language), omitting a section only if it truly has zero items.
 
       Make the summary self-sufficient: the next turn will see only the preserved
       messages (earlier user inputs and, when it fits, the most recent assistant step
       with its tool results kept verbatim after your summary) and this summary — every
       other assistant message, tool call, and tool result above will be gone. Summarize
       everything shown above without guessing beyond it; if a newer step was held back
-      to follow your summary verbatim, you do not see it here. In your own words,
-      preserve what you genuinely need to continue:
+      to follow your summary verbatim, you do not see it here. Preserve all context
+      needed to answer follow-up questions or continue implementation seamlessly:
 
-      - What the latest request is actually asking for: your reading of its intent and
-        any ambiguity you have already resolved — not a re-transcription, since what
-        fits is kept verbatim in the preserved messages. But those kept messages are
-        size-capped, so a long request is truncated there: if the latest request is
-        large (a big paste or file), preserve the parts at risk of being dropped —
-        above all the actual ask. If several requests are in play, say which one governs
-        the next move, and re-quote any still-relevant earlier request that may have
-        scrolled out of the kept messages.
-      - The instructions and constraints currently in force (user preferences,
-        project rules, environment and tooling limits) — condensed to what still
-        matters, keeping decisions you have already settled (what you chose and why)
-        separate from questions still open, so you neither silently reopen a closed
-        choice nor treat an undecided point as decided.
-      - What has actually been done, at high fidelity: keep the exact commands that
-        were run, the exact file paths touched, and whether each succeeded or failed —
-        and the results themselves, not just the commands: the concrete values
-        returned, the key lines or error text, the schema or signature a lookup
-        revealed, since re-running to recover them may be slow or impossible. Keep only
-        the final working version of any code; drop intermediate attempts and
-        already-resolved errors.
-      - What you still don't know: context the next step depends on that this
-        conversation never established — files or paths referenced but not yet read,
-        schemas or APIs assumed but unseen, questions the user has not answered. Name
-        these gaps so the next turn goes and checks them instead of assuming.
-      - The forward plan — and this is the moment to invest in it. Right now you
-        hold more context on this task than you ever will again; the next turn
-        resumes with less, so the plan you commit here is the one it will follow.
-        Give the exact next command or tool call, but don't stop at the next step:
-        set out the remaining sequence to finish, the decisions you have already
-        made for those upcoming steps (so the next turn doesn't reopen them), the
-        obstacles or edge cases you can already foresee and how you mean to handle
-        them, and any work you can commit to now — the exact patch, query, or shape
-        of the final answer you already know you will produce. Anything you settle
-        here is one less thing the next turn must rediscover. Include any required
-        format for the final answer.
+      1. **Goals, Topic Arc & Active Request**:
+         - Trace every distinct goal, sub-task, or topic phase covered across the whole
+           session in chronological order — never drop an earlier topic or its
+           conclusions just because later turns moved on to another area, since the
+           user may return to it or build docs and downstream modules on top of it.
+         - State which earlier requests were completed and which request currently
+           governs the next move, including your reading of its intent and any
+           ambiguity already resolved. Since preserved user messages are size-capped,
+           re-quote or preserve at high fidelity any large request or still-relevant
+           earlier user instruction that may have scrolled out of the kept window.
 
-      This conversation's event log stays on disk and a recovery pointer is appended below this summary automatically, so you need not reproduce long outputs verbatim — keep exact identifiers, key values and error lines, and name anything the next turn should look up.
+      2. **Standing Rules, Constraints, Scope Boundaries & Rejected Approaches**:
+         - Record every user preference, workflow or communication rule (such as
+           required global-progress framing when asking permission, or discuss-and-
+           confirm-before-editing gates), environment/account/browser/tooling rule,
+           and project convention currently in force.
+         - Preserve exact scope boundaries and negative exclusions: exact session,
+           date, or time-window cutoffs; items, sub-projects, or log entries that come
+           from other sessions or must be excluded; resources or topologies that must
+           NOT be modified, right-sized, or collapsed; and known data preconditions or
+           required pre-processing transforms before data can be reused downstream.
+         - Record alternatives, shortcuts, or user hypotheses that were evaluated and
+           ruled out — along with the concrete technical reason, callback dependency,
+           or side effect that would break if that approach were taken.
+
+      3. **Settled Findings, Decisions & Exact Specifications**:
+         - Preserve every technical conclusion, accounting or attribution rule,
+           architecture/fallback logic, and UI/behavior specification settled anywhere
+           in the conversation, keeping settled choices (what was decided and why)
+           strictly separate from open questions so the next turn neither silently
+           reopens a closed decision nor treats an open question as decided.
+         - Whenever a list of configuration keys, environment variables, flags, UI
+           states/labels, or feature behaviors was finalized or pruned, list the
+           complete enumeration explicitly — both what was **kept** and what was
+           **removed, hidden, or converted into fixed constants** (with their exact
+           values or display rules), rather than summarizing vaguely as "cleaned up
+           config" or "aligned behavior".
+
+      4. **Concrete Work Done, Exact Identifiers & Results**:
+         - Keep exact identifiers verbatim: file and script paths, module/class/
+           function/method names, config and env var names, CLI commands and flags,
+           baseline/snippet/issue IDs, device or data-source names, numeric thresholds
+           and time windows, and exact UI copy or label templates.
+         - Record what was actually run or edited, whether each step succeeded or
+           failed, and the concrete values, schemas, signatures, or error lines
+           revealed — keeping only the final working version of code or designs while
+           dropping superseded trial noise.
+
+      5. **Open Gaps & Unverified Claims**:
+         - Name context the next step still lacks that this conversation never
+           established: files referenced but unread, schemas or APIs assumed but
+           unseen, or questions the user has not answered, so the next turn checks
+           them rather than assuming.
+
+      6. **Current State & Forward Plan**:
+         - Right now you hold more context on this task than you ever will again; the
+           plan you commit here is the one the next turn will follow. State the exact
+           state at the compaction boundary, the exact next command, tool call, or
+           reply structure, the remaining sequence to finish, decisions already made
+           for upcoming steps, foreseeable edge cases and how to handle them, and any
+           exact patch, query, or answer structure you can already commit to. Include
+           any required format for the final answer.
+
+      This conversation's event log stays on disk and a recovery pointer is appended below this summary automatically, so you need not reproduce long raw tool outputs verbatim — keep exact identifiers, key values, enumerations, and error lines in the summary, and name anything the next turn should look up.
 
       Your TODO list is re-attached automatically below this summary from its live
       source, so do not transcribe it — copying it wastes space and can contradict the
@@ -4337,11 +4446,14 @@ describe('FullCompaction', () => {
       on it. Likewise, if the code a check covers changed after it passed, mark that
       result as unverified.
 
-      Be concise, and keep the summary proportional to the task: a long multi-step
-      task warrants detail, but a trivial or nearly finished exchange needs only a
-      sentence or two — do not pad it out. Include the critical data, identifiers, and
-      references needed to continue, and omit anything that does not change the next
-      move.
+      Scale the summary's length and density to the true breadth of the conversation:
+      a brief exchange needs only a few lines under the relevant sections, whereas a
+      long multi-topic engineering session warrants a thorough, information-dense
+      handoff (up to several thousand words) so that no standing rule, earlier topic's
+      settled conclusions, negative exclusion, or exact identifier is lost. Cut
+      conversational filler and dead-end trial logs — never prune settled facts,
+      constraints, or specifications just because they do not appear needed for the
+      immediate next command.
 
       Respond with text only. Do not call any tools — you already have everything you
       need in the conversation history.",
