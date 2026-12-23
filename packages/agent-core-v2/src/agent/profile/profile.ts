@@ -96,6 +96,9 @@ export interface ProfileModelContext {
   readonly reservedContextSize: number | undefined;
   readonly compactionTriggerRatio: number | undefined;
   readonly compactionMaxAttempts: number | undefined;
+  readonly compactionModel?: string | undefined;
+  readonly compactionEffort?: string | undefined;
+  readonly compactionMicroCompact?: boolean | undefined;
 }
 
 export interface ProfileSetModelResult {

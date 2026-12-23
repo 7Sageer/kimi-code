@@ -71,4 +71,4 @@ move.
 Respond with text only. Do not call any tools — you already have everything you
 need in the conversation history.
 
-${custom_instruction_block}
+${omitted_tool_content_block}${custom_instruction_block}

@@ -333,7 +333,11 @@ export class AgentLoopRequestObserver implements LoopLlmRunObserver {
     }
     const inputTokens = usage === undefined ? undefined : inputTotal(usage);
     const recorded = observation.recorded;
-    if (recorded !== undefined && usage !== undefined && inputTokens !== undefined && inputTokens + usage.output > 0) {
+    const uncachedCompaction =
+      request.source.type === 'operation' &&
+      request.source.requestKind === 'full_compaction' &&
+      request.promptCacheProbe !== 'compaction';
+    if (!uncachedCompaction && recorded !== undefined && usage !== undefined && inputTokens !== undefined && inputTokens + usage.output > 0) {
       const measured: MeasuredRequest = {
         modelAlias: request.modelAlias,
         contextRevision: request.contextRevision,

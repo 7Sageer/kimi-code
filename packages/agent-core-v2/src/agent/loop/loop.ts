@@ -6,7 +6,7 @@ import type { AgentTaskInfo } from '#/features/task/agent/types';
 import type { FinishReason, LlmTiming } from '@moonshot-ai/core/llm/response';
 import type { ContentPart, Message, ToolCall, ToolDescription as Tool, UserMessage } from '@moonshot-ai/core/llm/message';
 import type { TokenUsage } from '@moonshot-ai/core/llm/usage';
-import type { LlmRequestModel } from '@moonshot-ai/core/llm/request';
+import type { LlmModelSpec, LlmRequestModel, ThinkingEffort } from '@moonshot-ai/core/llm/request';
 import type { FullLoopLlmRequester } from '@moonshot-ai/core/loop/request';
 import type { HookImplementerRegistration, HookRegistration } from '@moonshot-ai/core/hook/registry';
 import type {
@@ -221,6 +221,15 @@ export interface LoopRequestContent {
   readonly messages: readonly Message[];
 }
 
+export interface CompactionRequesterResolution {
+  readonly requester: FullLoopLlmRequester;
+  readonly modelAlias: string;
+  readonly model: LlmModelSpec;
+  readonly maxOutputSize: number | undefined;
+  readonly thinkingLevel: ThinkingEffort;
+  readonly dedicatedModel: boolean;
+}
+
 export interface IAgentLoopSeed {
   readonly _serviceBrand: undefined;
   readonly initialTools?: readonly Tool[];
@@ -232,6 +241,8 @@ export interface IAgentLoopService extends EffectiveProfileReader {
   readonly _serviceBrand: undefined;
 
   readonly requester: FullLoopLlmRequester;
+
+  resolveCompactionRequester?(): CompactionRequesterResolution | undefined;
 
   readonly loop: Loop;
 

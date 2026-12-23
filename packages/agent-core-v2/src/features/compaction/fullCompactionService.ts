@@ -49,6 +49,7 @@ import { ISessionRunGate } from '#/session/sessionActivity/sessionRunGate';
 import { renderCompactionInstruction } from './compactionInstruction';
 import { compactionRequestUsedTokens } from './compactionBudget';
 import { renderContextRecoveryPointer } from './contextRecovery';
+import { slimCompactionHistory } from './preCompactionSlim';
 import {
   IAgentFullCompactionService,
   type FullCompactionInput,
@@ -546,12 +547,12 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
   private shouldRecoverFromContextOverflow(
     error: unknown,
     estimatedRequestTokens = this.currentRequestTokens(),
+    effectiveMax = this.getEffectiveMaxContextTokens(),
   ): boolean {
     if (isCodedError(error) && error.code === ErrorCodes.CONTEXT_OVERFLOW) return true;
     if (isLlmErrorMessage(error)) {
       if (error.kind === 'context_overflow') return true;
       if ((error.kind !== 'status' && error.kind !== 'request_too_large') || error.statusCode !== 413) return false;
-      const effectiveMax = this.getEffectiveMaxContextTokens();
       return (
         effectiveMax > 0 &&
         estimatedRequestTokens >= effectiveMax * OVERFLOW_STATUS_RECOVERY_RATIO
@@ -560,7 +561,6 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     const statusError = findAPIStatusError(error);
     if (statusError instanceof APIContextOverflowError) return true;
     if (statusError === undefined || statusError.statusCode !== 413) return false;
-    const effectiveMax = this.getEffectiveMaxContextTokens();
     return (
       effectiveMax > 0 &&
       estimatedRequestTokens >= effectiveMax * OVERFLOW_STATUS_RECOVERY_RATIO
@@ -970,32 +970,55 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
 
       await Promise.all([...this.willCompactListeners].map(async (listener) => listener(active)));
 
-      const resolvedModel = this.loopService.resolveModelContext();
-      thinkingEffort = resolvedModel.thinkingLevel;
-      const maxContextTokens = resolvedModel.model.maxContextSize ?? 0;
+      const resolvedMainModel = this.loopService.resolveModelContext();
+      const dedicatedCompaction = this.loopService.resolveCompactionRequester?.();
+      const compactionRequester = dedicatedCompaction?.requester ?? this.loopService.requester;
+      const compactionModel = dedicatedCompaction?.model ?? resolvedMainModel.model;
+      const compactionMaxOutputBase =
+        dedicatedCompaction !== undefined
+          ? dedicatedCompaction.maxOutputSize
+          : resolvedMainModel.maxOutputSize;
+      thinkingEffort = dedicatedCompaction?.thinkingLevel ?? resolvedMainModel.thinkingLevel;
+      const maxContextTokens =
+        compactionModel.maxInputSize ?? compactionModel.maxContextSize ?? 0;
       const defaultCompactionCap =
         maxContextTokens > 0
           ? Math.min(maxContextTokens, DEFAULT_COMPACTION_MAX_COMPLETION_TOKENS)
           : undefined;
-      const compactionMaxOutputSize = resolvedModel.maxOutputSize ?? defaultCompactionCap;
+      const compactionMaxOutputSize = compactionMaxOutputBase ?? defaultCompactionCap;
 
-      const instruction = renderCompactionInstruction({ customInstruction: data.instruction });
+      const enableMicroCompact =
+        resolvedMainModel.compactionMicroCompact ?? (dedicatedCompaction?.dedicatedModel === true);
+      const slimmed = enableMicroCompact ? slimCompactionHistory(prefixToSummarize) : undefined;
+      const initialHistoryForModel = slimmed?.messages ?? prefixToSummarize;
+      const activeAnchor = anchorIndex >= 0 ? initialHistoryForModel[anchorIndex] : undefined;
+      const prefixModified = slimmed?.modified === true;
+      const abandonsPromptCache = dedicatedCompaction?.dedicatedModel === true || prefixModified;
 
-      const maxAttempts = resolvedModel.compactionMaxAttempts ?? MAX_COMPACTION_RETRY_ATTEMPTS;
-      let historyForModel: readonly ContextMessage[] = prefixToSummarize;
+      const instruction = renderCompactionInstruction({
+        customInstruction: data.instruction,
+        hasSlimmedToolContent: prefixModified,
+      });
+
+      const maxAttempts = resolvedMainModel.compactionMaxAttempts ?? MAX_COMPACTION_RETRY_ATTEMPTS;
+      let historyForModel: readonly ContextMessage[] = initialHistoryForModel;
       let droppedCount = 0;
       let shrinkCount = 0;
       let attemptsUsed = 1;
       const instructionMessage = createUserMessage(instruction);
       const instructionTokens = this.tokenCounting.estimateMessage(instructionMessage);
       const tokenProfile = buildHistoryTokenProfile(
-        prefixToSummarize,
+        prefixModified ? [] : prefixToSummarize,
         this.requestTokens([]),
         (message) => this.tokenCounting.estimateMessage(message),
       );
+      const effectiveCompactionWindow =
+        dedicatedCompaction?.dedicatedModel === true
+          ? maxContextTokens
+          : this.getEffectiveMaxContextTokens();
       const measureSummaryRequest = (messagesToCompact: readonly ContextMessage[]): SummaryRequest => {
         const activeToolStubs =
-          anchorIndex >= 0 && messagesToCompact.at(-1) === anchor ? toolStubs : [];
+          anchorIndex >= 0 && messagesToCompact.at(-1) === activeAnchor ? toolStubs : [];
         const messages: Message[] = [...messagesToCompact, ...activeToolStubs, instructionMessage];
         const profiledRequestTokens = tokenProfile.estimateRequest(messages);
         const activeToolStubTokens =
@@ -1003,18 +1026,18 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
             ? toolStubTokens
             : this.tokenCounting.estimateMessages(activeToolStubs);
         const estimatedTokens =
-          messagesToCompact.length === prefixToSummarize.length
+          !prefixModified && messagesToCompact.length === initialHistoryForModel.length
             ? Math.max(
                 tokensBefore + activeToolStubTokens + instructionTokens,
                 profiledRequestTokens,
               )
             : profiledRequestTokens;
         const usedTokens = compactionRequestUsedTokens({
-          anchorUsage: anchor?.usage,
+          anchorUsage: prefixModified ? undefined : anchor?.usage,
           toolStubTokens: activeToolStubTokens,
           instructionTokens,
           estimatedRequestTokens: estimatedTokens,
-          maxTokens: this.getEffectiveMaxContextTokens(),
+          maxTokens: effectiveCompactionWindow,
           droppedCount,
         });
         const squeezedByWindow =
@@ -1058,14 +1081,20 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         propose: (ctx) => {
           if (signal.aborted) return undefined;
           const error = ctx.error;
-          const isContextOverflow = this.shouldRecoverFromContextOverflow(error, summaryRequest.estimatedTokens);
+          const isContextOverflow = this.shouldRecoverFromContextOverflow(
+            error,
+            summaryRequest.estimatedTokens,
+            effectiveCompactionWindow,
+          );
           const truncatedForLackOfRoom =
             summaryRequest.squeezedByWindow &&
             (error === truncation ||
               (error.kind === 'empty_response' &&
                 (error.finishReason === 'truncated' || error.rawFinishReason === 'length')));
           if (isContextOverflow || truncatedForLackOfRoom) {
-            if (isContextOverflow) this.observeContextOverflow(summaryRequest.estimatedTokens);
+            if (isContextOverflow && dedicatedCompaction?.dedicatedModel !== true) {
+              this.observeContextOverflow(summaryRequest.estimatedTokens);
+            }
             if (
               shrinkCount >= MAX_COMPACTION_OVERFLOW_SHRINK_ATTEMPTS ||
               attemptsUsed >= maxAttempts ||
@@ -1111,15 +1140,35 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         },
       };
 
-      thinkingEffort = this.loopService.resolveModelContext().thinkingLevel;
-      const outcome = await this.loopService.requester.with({
-        model: { maxOutputTokens: this.loopService.resolveMaxOutputTokens(compactionMaxOutputSize) },
+      thinkingEffort =
+        dedicatedCompaction?.thinkingLevel ?? this.loopService.resolveModelContext().thinkingLevel;
+      const logFields = {
+        droppedCount,
+        ...(slimmed === undefined || !slimmed.modified
+          ? {}
+          : {
+              slimmedToolResults: slimmed.slimmedToolResults,
+              slimmedToolInputs: slimmed.slimmedToolInputs,
+              deduplicatedReads: slimmed.deduplicatedReads,
+              strippedMediaParts: slimmed.strippedMediaParts,
+            }),
+      };
+      const baseCacheKey = this.loopService.resolveRequestParams().model?.cacheKey;
+      const compactionCacheKey =
+        abandonsPromptCache && baseCacheKey !== undefined && !baseCacheKey.endsWith(':compaction')
+          ? `${baseCacheKey}:compaction`
+          : undefined;
+      const outcome = await compactionRequester.with({
+        model: {
+          maxOutputTokens: this.loopService.resolveMaxOutputTokens(compactionMaxOutputSize),
+          ...(compactionCacheKey === undefined ? {} : { cacheKey: compactionCacheKey }),
+        },
         content: { messages: summaryRequest.messages, usedTokens: summaryRequest.usedTokens },
         attributes: {
           kind: 'compaction',
           turnId: active.originTurnId,
-          logFields: { droppedCount },
-          promptCacheProbe: 'compaction',
+          logFields,
+          ...(abandonsPromptCache ? {} : { promptCacheProbe: 'compaction' }),
         },
         policy: { retry: { maxAttemptsPerStep: 1 }, recoveries: [recovery], validate },
       }).generate({}, {
@@ -1137,7 +1186,8 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         const message = outcome.reason instanceof Error ? outcome.reason.message : 'The operation was aborted.';
         throw new DOMException(message, 'AbortError');
       }
-      thinkingEffort = this.loopService.resolveModelContext().thinkingLevel;
+      thinkingEffort =
+        dedicatedCompaction?.thinkingLevel ?? this.loopService.resolveModelContext().thinkingLevel;
       const attempt = collectSummary(outcome, thinkingEffort);
 
       const applyGate = await this.acquireApplyBoundary(active, data.source, signal);

@@ -627,6 +627,9 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       reservedContextSize: loopControl?.reservedContextSize,
       compactionTriggerRatio: loopControl?.compactionTriggerRatio,
       compactionMaxAttempts: loopControl?.compactionMaxAttempts,
+      compactionModel: loopControl?.compactionModel,
+      compactionEffort: loopControl?.compactionEffort,
+      compactionMicroCompact: loopControl?.compactionMicroCompact,
     };
   }
 

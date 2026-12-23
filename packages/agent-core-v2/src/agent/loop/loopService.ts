@@ -21,8 +21,11 @@ import { IAgentToolActivationService } from '#/agent/toolActivation/toolActivati
 import { ISessionRequestAttributionService } from '#/session/requestAttribution/requestAttribution';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { visibilityClientKind } from '#/app/clientKind/clientKind';
+import { ManagedPolicyErrors } from '#/app/managedPolicy/errors';
 import {
+  blockedErrorMessage,
   IManagedPolicyService,
+  modelPolicyViolation,
   withManagedInstructions,
 } from '#/app/managedPolicy/managedPolicy';
 import { credentialRecovery } from '@moonshot-ai/core/llm/policy/credentials';
@@ -76,10 +79,25 @@ import {
   type InitializedLlmRequestPart,
 } from '@moonshot-ai/core/llm/requester';
 import { createLlmRequesterExecution } from '@moonshot-ai/core/llm/policy/policy';
+import {
+  modelSupportsThinking,
+  resolveThinkingEffortForModel,
+  resolveThinkingKeep,
+} from '@moonshot-ai/core/llm/thinking';
+import { createRawLoopRequester } from '@moonshot-ai/core/loop/requester';
+import { KIMI_CODE_PLATFORM_ID } from '@moonshot-ai/kimi-code-account';
+import type { Model } from '#/features/providerCatalog/catalog/model/catalog';
 import { resolveMaxOutputTokens } from '#/features/providerCatalog/catalog/model/completion-budget';
 import type { ModelOverrides } from '#/features/providerCatalog/catalog/model/model.types';
+import {
+  requiresStrictThinkingValidation,
+  type ThinkingConfig,
+} from '#/features/providerCatalog/catalog/model/thinking';
 import { getProviderDefinition } from '#/features/providerCatalog/catalog/provider/provider-definition';
-import { THINKING_SECTION } from '#/features/providerCatalog/config/configSection';
+import {
+  DEFAULT_MODEL_SECTION,
+  THINKING_SECTION,
+} from '#/features/providerCatalog/config/configSection';
 import { IProviderDiscoveryService } from '#/features/providerCatalog/config/discovery';
 import { ISessionAgentProfileCatalog } from '#/session/sessionAgentProfileCatalog/sessionAgentProfileCatalog';
 import { AgentSpaceImpl } from '#/agent/agentContext/agentSpace';
@@ -100,6 +118,7 @@ import { IWireService } from '#/wire/wire';
 import { LOOP_CONTROL_SECTION } from './configSection';
 import type { LoopControl } from './loopControlConfig';
 import {
+  type CompactionRequesterResolution,
   IAgentLoopSeed,
   IAgentLoopService,
   type LoopCancelOptions,
@@ -368,6 +387,184 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
       throw new BugIndicatingError('Agent loop is not started');
     }
     return this.loop.requester;
+  }
+
+  resolveCompactionRequester(): CompactionRequesterResolution | undefined {
+    if (!this.released || this.loop.baseRequester === undefined) {
+      throw new BugIndicatingError('Agent loop is not started');
+    }
+    const mainResolved = this.resolveModelContext();
+    const configuredModel = mainResolved.compactionModel?.trim();
+    const configuredEffort = mainResolved.compactionEffort?.trim();
+    const hasConfiguredModel = configuredModel !== undefined && configuredModel.length > 0;
+    const hasConfiguredEffort = configuredEffort !== undefined && configuredEffort.length > 0;
+    if (!hasConfiguredModel && !hasConfiguredEffort) return undefined;
+
+    const mainModel = this.providerCatalog.get(mainResolved.modelAlias);
+    const target = hasConfiguredModel
+      ? this.resolveCompactionModelTarget(configuredModel, mainResolved.modelAlias, mainModel)
+      : { alias: mainResolved.modelAlias, model: mainModel, dedicatedModel: false };
+    const strict = requiresStrictThinkingValidation(
+      this.providerCatalog,
+      target.model.protocol,
+      target.model.providerType,
+    );
+    const thinkingLevel = hasConfiguredEffort
+      ? resolveThinkingEffortForModel(configuredEffort, undefined, target.model.spec, strict)
+      : !target.dedicatedModel
+        ? mainResolved.thinkingLevel
+        : !modelSupportsThinking(target.model.spec)
+          ? 'off'
+          : resolveThinkingEffortForModel(
+              mainResolved.thinkingLevel,
+              undefined,
+              target.model.spec,
+              strict,
+            );
+    const baseParams = this.resolveRequestParams();
+    const thinkingConfig = this.config.get<ThinkingConfig>(THINKING_SECTION);
+    const overrides = this.config.get<ModelOverrides>('modelOverrides');
+    const maxOutputTokens = this.resolveMaxOutputTokens(target.model.maxOutputSize);
+    const params: InitializedLlmRequestPart = {
+      ...baseParams,
+      model: {
+        ...baseParams.model,
+        spec: target.model.spec,
+        cacheKey: target.dedicatedModel
+          ? `${this.sessionContext.sessionId}:compaction`
+          : this.sessionContext.sessionId,
+        thinking: {
+          effort: thinkingLevel,
+          keep: resolveThinkingKeep(
+            overrides?.thinkingKeep,
+            thinkingConfig?.keep,
+            thinkingLevel,
+          ),
+        },
+        ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+      },
+    };
+    const baseRequester = this.providerCatalog
+      .createRequester(target.model, params, this.requesterExecution)
+      .with({
+        profile: { systemPrompt: this.getSystemPrompt() },
+        attributes: { modelAlias: target.alias, providerType: target.model.providerType },
+        policy: {
+          retry: {
+            maxAttemptsPerStep: this.config.get<LoopControl>(LOOP_CONTROL_SECTION)?.maxAttemptsPerStep,
+            infiniteRetry: this.infiniteRetryEnabled,
+          },
+        },
+      });
+    const requester = createRawLoopRequester(
+      () => baseRequester as FullLoopLlmRequester,
+      () => this.loop.state.messages,
+      () => this.loop.state.profile,
+      () => this.loop.policy.asPolicy(),
+      () => this.observer,
+    );
+    return {
+      requester,
+      modelAlias: target.alias,
+      model: target.model.spec,
+      maxOutputSize: target.model.maxOutputSize,
+      thinkingLevel,
+      dedicatedModel: target.dedicatedModel,
+    };
+  }
+
+  private resolveCompactionModelTarget(
+    configuredModel: string,
+    mainModelAlias: string,
+    mainModel: Model,
+  ): { readonly alias: string; readonly model: Model; readonly dedicatedModel: boolean } {
+    const candidates = new Set<string>();
+    if (this.providerCatalog.lookup(configuredModel) !== undefined) {
+      candidates.add(configuredModel);
+    }
+    const platformQualified = `${KIMI_CODE_PLATFORM_ID}/${configuredModel}`;
+    if (this.providerCatalog.lookup(platformQualified) !== undefined) {
+      candidates.add(platformQualified);
+    }
+    for (const byName of this.providerCatalog.findByName(configuredModel)) {
+      candidates.add(byName);
+    }
+    let fallback: { readonly alias: string; readonly model: Model } | undefined;
+    for (const alias of candidates) {
+      const candidate = this.providerCatalog.get(alias);
+      if (candidate.providerName === mainModel.providerName) {
+        this.assertCompactionModelAllowed(alias, candidate);
+        return {
+          alias,
+          model: candidate,
+          dedicatedModel: alias !== mainModelAlias || candidate.spec.name !== mainModel.spec.name,
+        };
+      }
+      fallback ??= { alias, model: candidate };
+    }
+    if (fallback !== undefined) {
+      this.assertCompactionModelAllowed(fallback.alias, fallback.model);
+      return {
+        alias: fallback.alias,
+        model: fallback.model,
+        dedicatedModel:
+          fallback.alias !== mainModelAlias || fallback.model.spec.name !== mainModel.spec.name,
+      };
+    }
+    const detected = this.providerCatalog.resolveCapability(
+      mainModel.protocol,
+      configuredModel,
+      mainModel.providerType,
+    );
+    const derived: Model = {
+      ...mainModel,
+      id: configuredModel,
+      aliases: [],
+      displayName: configuredModel,
+      spec: {
+        ...mainModel.spec,
+        name: configuredModel,
+        ...(detected === undefined ? {} : { capability: detected }),
+      },
+    };
+    this.assertCompactionModelAllowed(configuredModel, derived);
+    return {
+      alias: configuredModel,
+      model: derived,
+      dedicatedModel:
+        configuredModel !== mainModel.spec.name && configuredModel !== mainModelAlias,
+    };
+  }
+
+  private assertCompactionModelAllowed(alias: string, model: Model): void {
+    const managedConfig = this.managedPolicy?.managedConfig;
+    const managedLoopControl = managedConfig?.[LOOP_CONTROL_SECTION] as LoopControl | undefined;
+    const pinned = managedConfig?.[DEFAULT_MODEL_SECTION];
+    if (
+      typeof pinned === 'string' &&
+      pinned.length > 0 &&
+      alias !== pinned &&
+      managedLoopControl?.compactionModel === undefined
+    ) {
+      throw new Error2(
+        ManagedPolicyErrors.codes.MANAGED_POLICY_BLOCKED,
+        blockedErrorMessage(`model is pinned to "${pinned}"`),
+      );
+    }
+    const modelsPolicy = this.managedPolicy?.policy?.models;
+    if (modelsPolicy === undefined) return;
+    const violation = modelPolicyViolation(modelsPolicy, {
+      alias,
+      id: model.id,
+      providerName: model.providerName,
+      providerType: model.providerType,
+    });
+    if (violation !== undefined) {
+      throw new Error2(
+        ManagedPolicyErrors.codes.MANAGED_POLICY_BLOCKED,
+        blockedErrorMessage(violation),
+      );
+    }
   }
 
   private get disposing(): boolean {

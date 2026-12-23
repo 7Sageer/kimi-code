@@ -56,6 +56,9 @@ import {
   type TokenCountingConfig,
 } from '#/features/tokenCounting/agent/configSection';
 import {
+  LOOP_COMPACTION_EFFORT_ENV,
+  LOOP_COMPACTION_MICRO_COMPACT_ENV,
+  LOOP_COMPACTION_MODEL_ENV,
   LOOP_COMPACTION_TRIGGER_RATIO_ENV,
   LOOP_CONTROL_SECTION,
   LOOP_MAX_ATTEMPTS_PER_STEP_ENV,
@@ -1210,6 +1213,19 @@ describe('loopControl config section', () => {
 
     env[LOOP_MAX_STEPS_PER_TURN_ENV] = '50';
     expect(config.get<LoopControl>(LOOP_CONTROL_SECTION).maxStepsPerTurn).toBe(50);
+
+    env[LOOP_COMPACTION_MODEL_ENV] = ' kimi-k3.2-flash ';
+    env[LOOP_COMPACTION_EFFORT_ENV] = ' low ';
+    env[LOOP_COMPACTION_MICRO_COMPACT_ENV] = 'true';
+    expect(config.get<LoopControl>(LOOP_CONTROL_SECTION)).toMatchObject({
+      compactionModel: 'kimi-k3.2-flash',
+      compactionEffort: 'low',
+      compactionMicroCompact: true,
+    });
+    env[LOOP_COMPACTION_MODEL_ENV] = '   ';
+    env[LOOP_COMPACTION_MICRO_COMPACT_ENV] = 'invalid';
+    expect(config.get<LoopControl>(LOOP_CONTROL_SECTION).compactionModel).toBeUndefined();
+    expect(config.get<LoopControl>(LOOP_CONTROL_SECTION).compactionMicroCompact).toBeUndefined();
 
     disposables.dispose();
   });

@@ -259,6 +259,9 @@ extra_skill_dirs = []
 #     max_steps_per_turn <- KIMI_LOOP_MAX_STEPS_PER_TURN (custom parse)
 #     max_attempts_per_step <- KIMI_LOOP_MAX_ATTEMPTS_PER_STEP (custom parse; deprecated fallback KIMI_LOOP_MAX_RETRIES_PER_STEP)
 #     compaction_trigger_ratio <- KIMI_LOOP_COMPACTION_TRIGGER_RATIO (custom parse)
+#     compaction_model <- KIMI_LOOP_COMPACTION_MODEL (custom parse)
+#     compaction_effort <- KIMI_LOOP_COMPACTION_EFFORT (custom parse)
+#     compaction_micro_compact <- KIMI_LOOP_COMPACTION_MICRO_COMPACT (custom parse)
 # ##########################################################################
 
 [loop_control]
@@ -268,6 +271,9 @@ extra_skill_dirs = []
 # reserved_context_size: integer
 # compaction_trigger_ratio: number
 # compaction_max_attempts: integer
+# compaction_model: string
+# compaction_effort: string
+# compaction_micro_compact: boolean
 
 # ##########################################################################
 # mcp

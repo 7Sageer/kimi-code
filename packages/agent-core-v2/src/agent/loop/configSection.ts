@@ -1,4 +1,4 @@
-import { parseNumberEnv } from '#/_base/utils/env';
+import { parseBooleanEnv, parseNumberEnv } from '#/_base/utils/env';
 import { type EnvBindings, envBindings, stripEnvBoundFields } from '#/app/config/config';
 import { registerConfigSection } from '#/app/config/configSectionContributions';
 
@@ -10,6 +10,9 @@ export const LOOP_MAX_STEPS_PER_TURN_ENV = 'KIMI_LOOP_MAX_STEPS_PER_TURN';
 export const LOOP_MAX_ATTEMPTS_PER_STEP_ENV = 'KIMI_LOOP_MAX_ATTEMPTS_PER_STEP';
 export const LOOP_MAX_RETRIES_PER_STEP_ENV = 'KIMI_LOOP_MAX_RETRIES_PER_STEP';
 export const LOOP_COMPACTION_TRIGGER_RATIO_ENV = 'KIMI_LOOP_COMPACTION_TRIGGER_RATIO';
+export const LOOP_COMPACTION_MODEL_ENV = 'KIMI_LOOP_COMPACTION_MODEL';
+export const LOOP_COMPACTION_EFFORT_ENV = 'KIMI_LOOP_COMPACTION_EFFORT';
+export const LOOP_COMPACTION_MICRO_COMPACT_ENV = 'KIMI_LOOP_COMPACTION_MICRO_COMPACT';
 
 function parseNonNegativeInt(raw: string): number | undefined {
   const value = raw.trim();
@@ -23,6 +26,11 @@ function parseCompactionTriggerRatio(raw: string): number | undefined {
   return parsed !== undefined && parsed >= 0.5 && parsed <= 0.99 ? parsed : undefined;
 }
 
+function parseNonEmptyString(raw: string): string | undefined {
+  const value = raw.trim();
+  return value.length > 0 ? value : undefined;
+}
+
 export const loopControlEnvBindings: EnvBindings<LoopControl> = envBindings(LoopControlSchema, {
   maxStepsPerTurn: { env: LOOP_MAX_STEPS_PER_TURN_ENV, parse: parseNonNegativeInt },
   maxAttemptsPerStep: {
@@ -33,6 +41,18 @@ export const loopControlEnvBindings: EnvBindings<LoopControl> = envBindings(Loop
   compactionTriggerRatio: {
     env: LOOP_COMPACTION_TRIGGER_RATIO_ENV,
     parse: parseCompactionTriggerRatio,
+  },
+  compactionModel: {
+    env: LOOP_COMPACTION_MODEL_ENV,
+    parse: parseNonEmptyString,
+  },
+  compactionEffort: {
+    env: LOOP_COMPACTION_EFFORT_ENV,
+    parse: parseNonEmptyString,
+  },
+  compactionMicroCompact: {
+    env: LOOP_COMPACTION_MICRO_COMPACT_ENV,
+    parse: parseBooleanEnv,
   },
 });
 
