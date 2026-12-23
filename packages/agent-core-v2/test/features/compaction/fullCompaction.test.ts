@@ -329,6 +329,25 @@ describe('compaction cut point', () => {
     expect(cut.summaryPrefix).toHaveLength(2);
     expect(cut.compactedCount).toBe(2);
   });
+
+  it('preserves the latest closed step on multi-step histories without positive usage', () => {
+    const history: Message[] = [
+      createUserMessage('u1'),
+      assistant('a1'),
+      createUserMessage('u2'),
+      assistant('a2', {
+        toolCalls: [{ type: 'function', id: 'c1', name: 'Read', arguments: '{}' }],
+      }),
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'file body' }] },
+    ];
+    const cut = planCompactionCut(history);
+    expect(cut.anchorIndex).toBe(-1);
+    expect(cut.latestUsageIndex).toBe(-1);
+    expect(cut.summaryPrefix).toHaveLength(3);
+    expect(cut.compactedCount).toBe(3);
+    expect(cut.preservedStepCount).toBe(1);
+    expect(cut.toolStubs).toEqual([]);
+  });
 });
 
 describe('FullCompaction', () => {
