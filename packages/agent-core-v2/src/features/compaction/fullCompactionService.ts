@@ -8,6 +8,8 @@ import {
   assistantUsageTotal,
   buildCompactionSummaryText,
   buildContextCompactionShape,
+  collectCompactableUserMessages,
+  COMPACT_USER_MESSAGE_MAX_TOKENS,
   COMPACTION_TOOL_RESULT_STUB,
   compactionProtectedTailStart,
   DEFAULT_MAX_PRESERVED_TAIL_STEPS,
@@ -21,6 +23,7 @@ import {
   type PlanCompactionCutOptions,
 } from '#/agent/contextMemory/compactionHandoff';
 import { ContextApplyCompaction } from '#/agent/contextMemory/contextEvents';
+import { IAgentEnvironmentService } from '#/agent/environmentBinding/agentEnvironment';
 import { contextFromHistoryEntry, historyFromContextPreservingToolNotes } from '#/agent/loop/history';
 import type { ContextMessage } from '#/agent/contextMemory/types';
 import { ISessionTokenCountingService } from '#/features/tokenCounting/session/sessionTokenCounting';
@@ -77,6 +80,10 @@ import { ISessionRunGate } from '#/session/sessionActivity/sessionRunGate';
 import { renderCompactionInstruction } from './compactionInstruction';
 import { compactionRequestUsedTokens } from './compactionBudget';
 import { renderContextRecoveryPointer } from './contextRecovery';
+import {
+  MAX_ACTIVE_WORKSPACE_SNAPSHOT_TOKENS,
+  renderActiveWorkspaceSnapshot,
+} from './activeWorkspaceSnapshot';
 import {
   IAgentFullCompactionService,
   type FullCompactionInput,
@@ -219,6 +226,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     @IAgentStateService private readonly states: IAgentStateService,
     @IWireService private readonly wire: IWireService,
     @ISessionRunGate private readonly runGate: ISessionRunGate,
+    @IAgentEnvironmentService private readonly environment?: IAgentEnvironmentService,
   ) {
     super();
     this.states.contributeState(fullCompactionKey);
@@ -1357,11 +1365,19 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
           throw this.discardForChangedHistory(active);
         }
         const summary = await this.postProcessSummary(attempt.summary);
+        const workspaceSnapshot = await this.renderWorkspaceSnapshot(
+          originalHistory,
+          cut.compactedCount,
+          summary,
+          keepThinking,
+        );
         const wireLines = await this.captureWireLines();
         signal.throwIfAborted();
         const recoveryFooter = this.renderRecoveryFooter(wireLines);
         const hasPreservedTail = cut.preservedStepCount > 0;
-        const summaryText = buildCompactionSummaryText(summary, { hasPreservedTail });
+        const summaryWithWorkspace =
+          workspaceSnapshot === undefined ? summary : `${summary.trim()}\n\n${workspaceSnapshot}`;
+        const summaryText = buildCompactionSummaryText(summaryWithWorkspace, { hasPreservedTail });
         const contextSummary = recoveryFooter === undefined ? summaryText : `${summaryText}\n\n${recoveryFooter}`;
         this.loopService.flushReminders();
         const currentRaw = this.loopService.rawHistory();
@@ -1389,6 +1405,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
           attempt.summaryOutputTokens === undefined
             ? undefined
             : attempt.summaryOutputTokens +
+              (workspaceSnapshot === undefined ? 0 : this.tokenCounting.estimateText(workspaceSnapshot)) +
               (hasPreservedTail ? this.tokenCounting.estimateText(POST_COMPACT_PRESERVED_TAIL_NOTE) : 0) +
               (recoveryFooter === undefined ? 0 : this.tokenCounting.estimateText(recoveryFooter));
         let tokensAfter = shape.tokensAfter;
@@ -1479,6 +1496,41 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
       return summary;
     }
     return `${summary.trim()}\n\n${renderTodoList(todos, '## TODO List')}`;
+  }
+
+  private async renderWorkspaceSnapshot(
+    originalHistory: readonly ContextMessage[],
+    compactedCount: number,
+    summary: string,
+    keepThinking: boolean,
+  ): Promise<string | undefined> {
+    const compactedMessages = originalHistory.slice(0, compactedCount);
+    const preservedMessages = originalHistory.slice(compactedCount);
+    const postBudget = this.postCompactionBudget();
+    let maxTokens = MAX_ACTIVE_WORKSPACE_SNAPSHOT_TOKENS;
+    if (postBudget !== undefined) {
+      const summaryReserve = this.tokenCounting.estimateText(summary) + 2_048;
+      const preservedTokens = this.estimateHistoryMessages(preservedMessages, keepThinking);
+      const keptUsers = collectCompactableUserMessages(compactedMessages);
+      const userReserve = Math.min(
+        COMPACT_USER_MESSAGE_MAX_TOKENS,
+        this.estimateHistoryMessages(keptUsers, keepThinking),
+      );
+      const headroom = Math.max(0, postBudget - summaryReserve - preservedTokens - userReserve);
+      maxTokens = Math.min(
+        MAX_ACTIVE_WORKSPACE_SNAPSHOT_TOKENS,
+        Math.floor(postBudget * 0.25),
+        headroom,
+      );
+    }
+    if (maxTokens < 300) return undefined;
+    return renderActiveWorkspaceSnapshot({
+      compactedMessages,
+      preservedMessages,
+      environment: this.environment,
+      estimateText: (text) => this.tokenCounting.estimateText(text),
+      maxTokens,
+    });
   }
 
   private async captureWireLines(): Promise<WireLineRange | undefined> {

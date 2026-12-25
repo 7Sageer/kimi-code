@@ -106,6 +106,8 @@ import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
 import { IWireService } from '#/wire/wire';
 import { IAgentTodoService } from '#/features/todo/todoService';
 import { IAgentGoalService } from '#/features/goal/goalService';
+import { IAgentEnvironmentService } from '#/agent/environmentBinding/agentEnvironment';
+import { ACTIVE_WORKSPACE_SNAPSHOT_HEADING } from '#/features/compaction/activeWorkspaceSnapshot';
 import { HostFileSystem } from '#/os/backends/node-local/hostFsService';
 
 const CATALOGUED_PROVIDER = {
@@ -3611,11 +3613,7 @@ describe('FullCompaction', () => {
 
       This conversation's event log stays on disk and a recovery pointer is appended below this summary automatically, so you need not reproduce long outputs verbatim — keep exact identifiers, key values and error lines, and name anything the next turn should look up.
 
-      Your TODO list is re-attached automatically below this summary from its live
-      source, so do not transcribe it — copying it wastes space and can contradict the
-      live version. What that list cannot hold is the reasoning between tasks — why one
-      was reordered or dropped, or a decision on one that constrains another — so
-      record that instead.
+      Your TODO list and live disk snapshots of the top workspace files modified or read before compaction are also re-attached automatically below this summary, so do not transcribe your TODO list or paste full file contents — focus instead on reasoning, invariants, why changes were made, and how components connect.
 
       Be honest about uncertainty. If an earlier step claimed something was done but
       was never verified (tests "passing", a fix "working", a file "created"), say so
@@ -4212,11 +4210,7 @@ describe('FullCompaction', () => {
 
       This conversation's event log stays on disk and a recovery pointer is appended below this summary automatically, so you need not reproduce long outputs verbatim — keep exact identifiers, key values and error lines, and name anything the next turn should look up.
 
-      Your TODO list is re-attached automatically below this summary from its live
-      source, so do not transcribe it — copying it wastes space and can contradict the
-      live version. What that list cannot hold is the reasoning between tasks — why one
-      was reordered or dropped, or a decision on one that constrains another — so
-      record that instead.
+      Your TODO list and live disk snapshots of the top workspace files modified or read before compaction are also re-attached automatically below this summary, so do not transcribe your TODO list or paste full file contents — focus instead on reasoning, invariants, why changes were made, and how components connect.
 
       Be honest about uncertainty. If an earlier step claimed something was done but
       was never verified (tests "passing", a fix "working", a file "created"), say so
@@ -4288,11 +4282,7 @@ describe('FullCompaction', () => {
 
       This conversation's event log stays on disk and a recovery pointer is appended below this summary automatically, so you need not reproduce long outputs verbatim — keep exact identifiers, key values and error lines, and name anything the next turn should look up.
 
-      Your TODO list is re-attached automatically below this summary from its live
-      source, so do not transcribe it — copying it wastes space and can contradict the
-      live version. What that list cannot hold is the reasoning between tasks — why one
-      was reordered or dropped, or a decision on one that constrains another — so
-      record that instead.
+      Your TODO list and live disk snapshots of the top workspace files modified or read before compaction are also re-attached automatically below this summary, so do not transcribe your TODO list or paste full file contents — focus instead on reasoning, invariants, why changes were made, and how components connect.
 
       Be honest about uncertainty. If an earlier step claimed something was done but
       was never verified (tests "passing", a fix "working", a file "created"), say so
@@ -6288,5 +6278,173 @@ describe('FullCompaction degenerate summary validation and recovery', () => {
       { role: 'assistant', text: 'recent assistant two' },
     ]);
     await ctx.expectResumeMatches();
+  });
+});
+
+describe('FullCompaction active workspace snapshot re-attachment', () => {
+  const model = useTestkitModel();
+
+  it('re-attaches live disk files prioritized by Edit/Write over Read, skips excluded/tail-read/outside files, and replays deterministically after post-compaction disk edits', async () => {
+    const tempWorkDir = mkdtempSync(join(tmpdir(), 'kimi-compact-a3-work-'));
+    try {
+      const ctx = await openTestAgent({ model: model(), cwd: tempWorkDir });
+      ctx.configure({
+        provider: CATALOGUED_PROVIDER,
+        modelCapabilities: { ...CATALOGUED_MODEL_CAPABILITIES, maxContextSize: 262_144 },
+        tools: ['Read', 'Write', 'Edit', 'Bash'],
+      });
+      await ctx.restorePersisted();
+
+      const env = ctx.get(IAgentEnvironmentService);
+      const { workDir } = env.workspaceRoots();
+      const lease = env.acquire(['fs']);
+      const fs = lease.environment.fs!;
+      const path = lease.environment.path!;
+      await fs.mkdir(path.resolve(workDir, 'src'), { recursive: true });
+      await fs.writeText(
+        path.resolve(workDir, 'src/engine.ts'),
+        'export function solve(): number {\n  return 42;\n}\n',
+      );
+      await fs.writeText(
+        path.resolve(workDir, 'src/config.ts'),
+        'export const MAX_STEPS = 128;\n',
+      );
+      await fs.writeText(
+        path.resolve(workDir, 'src/tail.ts'),
+        'export const ALREADY_IN_TAIL = true;\n',
+      );
+      await fs.writeText(
+        path.resolve(workDir, 'pnpm-lock.yaml'),
+        'lockfileVersion: 9.0\n',
+      );
+      await fs.writeBytes(
+        path.resolve(workDir, 'src/blob.dat'),
+        new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]),
+      );
+      lease.dispose();
+
+      ctx.appendUserMessage([{ type: 'text', text: 'fix engine and run tests' }]);
+      appendContext(
+        ctx.context,
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Reading and editing workspace files.' }],
+          toolCalls: [
+            { type: 'function', id: 'c_read_cfg', name: 'Read', arguments: '{"path":"src/config.ts"}' },
+            { type: 'function', id: 'c_read_lock', name: 'Read', arguments: '{"path":"pnpm-lock.yaml"}' },
+            { type: 'function', id: 'c_read_bin', name: 'Read', arguments: '{"path":"src/blob.dat"}' },
+            { type: 'function', id: 'c_read_out', name: 'Read', arguments: '{"path":"../outside-secret.txt"}' },
+            { type: 'function', id: 'c_edit_eng', name: 'Edit', arguments: '{"path":"src/engine.ts","old_string":"return 0;","new_string":"return 42;"}' },
+            { type: 'function', id: 'c_write_del', name: 'Write', arguments: '{"path":"src/temp_deleted.ts","content":"temp"}' },
+            { type: 'function', id: 'c_bash_fail', name: 'Bash', arguments: '{"command":"pnpm test --filter engine"}' },
+          ],
+          usage: { inputOther: 95_000, output: 300, inputCacheRead: 0, inputCacheCreation: 0 },
+        },
+        { role: 'tool', toolCallId: 'c_read_cfg', content: [{ type: 'text', text: '1\texport const MAX_STEPS = 128;' }] },
+        { role: 'tool', toolCallId: 'c_read_lock', content: [{ type: 'text', text: '1\tlockfileVersion: 9.0' }] },
+        { role: 'tool', toolCallId: 'c_read_bin', content: [{ type: 'text', text: 'binary' }] },
+        { role: 'tool', toolCallId: 'c_read_out', content: [{ type: 'text', text: 'secret' }] },
+        { role: 'tool', toolCallId: 'c_edit_eng', content: [{ type: 'text', text: 'Edited src/engine.ts' }] },
+        { role: 'tool', toolCallId: 'c_write_del', content: [{ type: 'text', text: 'Wrote src/temp_deleted.ts' }] },
+        { role: 'tool', toolCallId: 'c_bash_fail', content: [{ type: 'text', text: 'FAIL: exit code 1' }], isError: true },
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Reading tail.ts in latest preserved step.' }],
+          toolCalls: [{ type: 'function', id: 'c_tail_read', name: 'Read', arguments: '{"path":"src/tail.ts"}' }],
+          usage: { inputOther: 110_000, output: 90, inputCacheRead: 0, inputCacheCreation: 0 },
+        },
+        { role: 'tool', toolCallId: 'c_tail_read', content: [{ type: 'text', text: '1\texport const ALREADY_IN_TAIL = true;' }] },
+      );
+
+      model().lane('compaction').script(say('Compacted engine work summary.'));
+      const completed = ctx.once('compaction.completed');
+      await ctx.rpc.beginCompaction({});
+      await completed;
+
+      const summaryEntry = ctx.context.history().find((entry) => entry.origin?.kind === 'compaction_summary');
+      const summaryText = summaryEntry?.content.map((p) => (p.type === 'text' ? p.text : '')).join('') ?? '';
+      expect(summaryText).toContain(ACTIVE_WORKSPACE_SNAPSHOT_HEADING);
+      expect(summaryText).toContain('`src/engine.ts` (1x edit/write)');
+      expect(summaryText).toContain('`src/temp_deleted.ts` (1x edit/write, missing on disk)');
+      expect(summaryText).toContain('`pnpm test --filter engine` (failed)');
+      expect(summaryText).toContain('return 42;');
+      expect(summaryText).toContain('MAX_STEPS = 128');
+      expect(summaryText.indexOf('### `src/engine.ts`')).toBeLessThan(summaryText.indexOf('### `src/config.ts`'));
+      expect(summaryText).not.toContain('lockfileVersion');
+      expect(summaryText).not.toContain('ALREADY_IN_TAIL');
+      expect(summaryText).not.toContain('outside-secret');
+
+      const postLease = env.acquire(['fs']);
+      await postLease.environment.fs!.writeText(
+        postLease.environment.path!.resolve(workDir, 'src/engine.ts'),
+        'export function solve(): number {\n  return 999;\n}\n',
+      );
+      postLease.dispose();
+
+      await ctx.expectResumeMatches();
+    } finally {
+      rmSync(tempWorkDir, { recursive: true, force: true });
+    }
+  });
+
+  it('attaches line-numbered head and tail excerpts when a modified source file exceeds the per-file snapshot cap', async () => {
+    const tempWorkDir = mkdtempSync(join(tmpdir(), 'kimi-compact-a3-large-'));
+    try {
+      const ctx = await openTestAgent({ model: model(), cwd: tempWorkDir });
+      ctx.configure({
+        provider: CATALOGUED_PROVIDER,
+        modelCapabilities: { ...CATALOGUED_MODEL_CAPABILITIES, maxContextSize: 262_144 },
+        tools: ['Read', 'Edit'],
+      });
+      await ctx.restorePersisted();
+
+      const env = ctx.get(IAgentEnvironmentService);
+      const { workDir } = env.workspaceRoots();
+      const lease = env.acquire(['fs']);
+      const bigLines = Array.from(
+        { length: 900 },
+        (_, idx) => `export const SYMBOL_${String(idx + 1)} = "payload_line_${String(idx + 1)}_${'x'.repeat(24)}";`,
+      );
+      await lease.environment.fs!.writeText(
+        lease.environment.path!.resolve(workDir, 'large_module.ts'),
+        `${bigLines.join('\n')}\n`,
+      );
+      lease.dispose();
+
+      ctx.appendUserMessage([{ type: 'text', text: 'update large_module.ts' }]);
+      appendContext(
+        ctx.context,
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Edited large_module.ts.' }],
+          toolCalls: [
+            { type: 'function', id: 'c_edit_large', name: 'Edit', arguments: '{"path":"large_module.ts","old_string":"a","new_string":"b"}' },
+          ],
+          usage: { inputOther: 80_000, output: 100, inputCacheRead: 0, inputCacheCreation: 0 },
+        },
+        { role: 'tool', toolCallId: 'c_edit_large', content: [{ type: 'text', text: 'Updated large_module.ts' }] },
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Ready for next check.' }],
+          toolCalls: [],
+          usage: { inputOther: 85_000, output: 40, inputCacheRead: 0, inputCacheCreation: 0 },
+        },
+      );
+
+      model().lane('compaction').script(say('Compacted large_module update.'));
+      const completed = ctx.once('compaction.completed');
+      await ctx.rpc.beginCompaction({});
+      await completed;
+
+      const summaryEntry = ctx.context.history().find((entry) => entry.origin?.kind === 'compaction_summary');
+      const summaryText = summaryEntry?.content.map((p) => (p.type === 'text' ? p.text : '')).join('') ?? '';
+      expect(summaryText).toContain('### `large_module.ts` (modified 1x, 900 lines total — live disk excerpt:');
+      expect(summaryText).toContain('SYMBOL_1 =');
+      expect(summaryText).toContain('SYMBOL_900 =');
+      expect(summaryText).toContain('omitted; call Read with line_offset=');
+      await ctx.expectResumeMatches();
+    } finally {
+      rmSync(tempWorkDir, { recursive: true, force: true });
+    }
   });
 });

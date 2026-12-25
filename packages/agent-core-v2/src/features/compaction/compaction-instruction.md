@@ -54,11 +54,7 @@ to follow your summary, you do not see them here. In your own words, preserve:
 
 This conversation's event log stays on disk and a recovery pointer is appended below this summary automatically, so you need not reproduce long outputs verbatim — keep exact identifiers, key values and error lines, and name anything the next turn should look up.
 
-Your TODO list is re-attached automatically below this summary from its live
-source, so do not transcribe it — copying it wastes space and can contradict the
-live version. What that list cannot hold is the reasoning between tasks — why one
-was reordered or dropped, or a decision on one that constrains another — so
-record that instead.
+Your TODO list and live disk snapshots of the top workspace files modified or read before compaction are also re-attached automatically below this summary, so do not transcribe your TODO list or paste full file contents — focus instead on reasoning, invariants, why changes were made, and how components connect.
 
 Be honest about uncertainty. If an earlier step claimed something was done but
 was never verified (tests "passing", a fix "working", a file "created"), say so
