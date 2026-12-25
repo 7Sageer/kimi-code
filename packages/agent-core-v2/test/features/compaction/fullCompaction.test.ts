@@ -6447,4 +6447,97 @@ describe('FullCompaction active workspace snapshot re-attachment', () => {
       rmSync(tempWorkDir, { recursive: true, force: true });
     }
   });
+
+  it('centers oversized file excerpts on the latest mid-file Edit or partial Read line_offset alongside file header declarations', async () => {
+    const tempWorkDir = mkdtempSync(join(tmpdir(), 'kimi-compact-a3-focus-'));
+    try {
+      const ctx = await openTestAgent({ model: model(), cwd: tempWorkDir });
+      ctx.configure({
+        provider: CATALOGUED_PROVIDER,
+        modelCapabilities: { ...CATALOGUED_MODEL_CAPABILITIES, maxContextSize: 262_144 },
+        tools: ['Read', 'Edit'],
+      });
+      await ctx.restorePersisted();
+
+      const env = ctx.get(IAgentEnvironmentService);
+      const { workDir } = env.workspaceRoots();
+      const lease = env.acquire(['fs']);
+      const editFileLines = Array.from(
+        { length: 900 },
+        (_, idx) =>
+          idx + 1 === 450
+            ? 'export function computeActiveMidFilePatch(): string { return "MID_EDIT_TARGET_450"; }'
+            : `export const EDIT_MOD_LINE_${String(idx + 1)} = "filler_${String(idx + 1)}_${'x'.repeat(26)}";`,
+      );
+      const readFileLines = Array.from(
+        { length: 900 },
+        (_, idx) => `export const READ_MOD_LINE_${String(idx + 1)} = "reader_${String(idx + 1)}_${'y'.repeat(26)}";`,
+      );
+      await lease.environment.fs!.writeText(
+        lease.environment.path!.resolve(workDir, 'mid_edited.ts'),
+        `${editFileLines.join('\n')}\n`,
+      );
+      await lease.environment.fs!.writeText(
+        lease.environment.path!.resolve(workDir, 'mid_read.ts'),
+        `${readFileLines.join('\n')}\n`,
+      );
+      lease.dispose();
+
+      ctx.appendUserMessage([{ type: 'text', text: 'patch mid_edited.ts at line 450 and inspect mid_read.ts at line 620' }]);
+      appendContext(
+        ctx.context,
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Applying mid-file patch and partial read.' }],
+          toolCalls: [
+            {
+              type: 'function',
+              id: 'c_mid_edit',
+              name: 'Edit',
+              arguments: JSON.stringify({
+                path: 'mid_edited.ts',
+                old_string: 'old_fn()',
+                new_string: 'export function computeActiveMidFilePatch(): string { return "MID_EDIT_TARGET_450"; }',
+              }),
+            },
+            {
+              type: 'function',
+              id: 'c_mid_read',
+              name: 'Read',
+              arguments: JSON.stringify({
+                path: 'mid_read.ts',
+                line_offset: 620,
+                n_lines: 30,
+              }),
+            },
+          ],
+          usage: { inputOther: 90_000, output: 140, inputCacheRead: 0, inputCacheCreation: 0 },
+        },
+        { role: 'tool', toolCallId: 'c_mid_edit', content: [{ type: 'text', text: 'Edited mid_edited.ts' }] },
+        { role: 'tool', toolCallId: 'c_mid_read', content: [{ type: 'text', text: '620\texport const READ_MOD_LINE_620...' }] },
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Ready to verify.' }],
+          toolCalls: [],
+          usage: { inputOther: 95_000, output: 40, inputCacheRead: 0, inputCacheCreation: 0 },
+        },
+      );
+
+      model().lane('compaction').script(say('Compacted mid-file focus test.'));
+      const completed = ctx.once('compaction.completed');
+      await ctx.rpc.beginCompaction({});
+      await completed;
+
+      const summaryEntry = ctx.context.history().find((entry) => entry.origin?.kind === 'compaction_summary');
+      const summaryText = summaryEntry?.content.map((p) => (p.type === 'text' ? p.text : '')).join('') ?? '';
+      expect(summaryText).toContain('+ active region lines');
+      expect(summaryText).toContain('EDIT_MOD_LINE_1 =');
+      expect(summaryText).toContain('MID_EDIT_TARGET_450');
+      expect(summaryText).toContain('READ_MOD_LINE_1 =');
+      expect(summaryText).toContain('READ_MOD_LINE_625 =');
+      await ctx.expectResumeMatches();
+    } finally {
+      rmSync(tempWorkDir, { recursive: true, force: true });
+    }
+  });
 });

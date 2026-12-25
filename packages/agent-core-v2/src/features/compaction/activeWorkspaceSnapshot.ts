@@ -18,10 +18,12 @@ export const MAX_ACTIVE_SNAPSHOT_FILES = 5;
 
 const MAX_SNAPSHOT_FULL_READ_BYTES = 512 * 1024;
 const MIN_FILE_EXCERPT_BUDGET_TOKENS = 450;
+const MAX_FOCUS_HEADER_TOKENS = 900;
 const MAX_INDEX_MODIFIED_FILES = 12;
 const MAX_INDEX_READ_FILES = 8;
 const MAX_RECENT_BASH_COMMANDS = 5;
 const MAX_COMMAND_DISPLAY_CHARS = 110;
+const MAX_EDIT_SNIPPET_TRACK_CHARS = 4_000;
 
 const EXCLUDED_SEGMENTS = new Set([
   '.git',
@@ -60,6 +62,16 @@ interface TouchedFileStats {
   readCount: number;
   lastModifiedSeq: number;
   lastTouchedSeq: number;
+  lastEditSnippet?: string;
+  lastEditSnippetSeq: number;
+  lastReadOffset?: number;
+  lastReadCount?: number;
+  lastReadRangeSeq: number;
+}
+
+interface FocusLineRange {
+  readonly startZero: number;
+  readonly endExclusive: number;
 }
 
 interface BashCommandRecord {
@@ -227,7 +239,7 @@ export async function renderActiveWorkspaceSnapshot(
       return baseSection;
     }
     const note =
-      'The file snapshots below are read directly from live disk at compaction time — use them directly for reasoning and `Edit` instead of re-reading unchanged lines.';
+      'The file snapshots below are read directly from live disk at compaction time — use them directly for reasoning and `Edit` instead of re-reading unchanged lines. When you do need omitted lines from a large file, locate the symbol with `Grep` and `Read` a narrow slice (`line_offset`, `n_lines`) rather than reading whole files.';
     const withNote = `${baseSection}\n\n${note}\n\n${blocks.join('\n\n')}`;
     if (input.estimateText(withNote) <= input.maxTokens) {
       return withNote;
@@ -273,6 +285,8 @@ function extractCompactedActivity(
       readCount: 0,
       lastModifiedSeq: -1,
       lastTouchedSeq: -1,
+      lastEditSnippetSeq: -1,
+      lastReadRangeSeq: -1,
     };
     touchedByRawPath.set(rawPath, created);
     return created;
@@ -291,8 +305,24 @@ function extractCompactedActivity(
         if (rawPath === undefined || rawPath.startsWith('kimi-file://')) continue;
         seq += 1;
         const entry = ensureEntry(rawPath);
-        if (call.name === 'Write') entry.writeCount += 1;
-        else entry.editCount += 1;
+        if (call.name === 'Write') {
+          entry.writeCount += 1;
+          if (args['mode'] === 'append') {
+            entry.lastReadOffset = -80;
+            entry.lastReadCount = 80;
+            entry.lastReadRangeSeq = seq;
+          } else {
+            entry.lastEditSnippet = undefined;
+            entry.lastEditSnippetSeq = -1;
+          }
+        } else {
+          entry.editCount += 1;
+          const newStr = typeof args['new_string'] === 'string' ? args['new_string'] : undefined;
+          if (newStr !== undefined && newStr.trim().length > 0) {
+            entry.lastEditSnippet = newStr.slice(0, MAX_EDIT_SNIPPET_TRACK_CHARS);
+            entry.lastEditSnippetSeq = seq;
+          }
+        }
         entry.lastModifiedSeq = seq;
         entry.lastTouchedSeq = seq;
         continue;
@@ -306,6 +336,13 @@ function extractCompactedActivity(
         const entry = ensureEntry(rawPath);
         entry.readCount += 1;
         entry.lastTouchedSeq = seq;
+        const lineOffset = finiteInteger(args['line_offset']);
+        const nLines = finitePositiveInteger(args['n_lines']);
+        if (lineOffset !== undefined || nLines !== undefined) {
+          entry.lastReadOffset = lineOffset ?? 1;
+          entry.lastReadCount = nLines;
+          entry.lastReadRangeSeq = seq;
+        }
         continue;
       }
 
@@ -387,6 +424,15 @@ function mergeByResolvedPath(
         existing.stats.lastTouchedSeq,
         stats.lastTouchedSeq,
       );
+      if (stats.lastEditSnippetSeq > existing.stats.lastEditSnippetSeq) {
+        existing.stats.lastEditSnippet = stats.lastEditSnippet;
+        existing.stats.lastEditSnippetSeq = stats.lastEditSnippetSeq;
+      }
+      if (stats.lastReadRangeSeq > existing.stats.lastReadRangeSeq) {
+        existing.stats.lastReadOffset = stats.lastReadOffset;
+        existing.stats.lastReadCount = stats.lastReadCount;
+        existing.stats.lastReadRangeSeq = stats.lastReadRangeSeq;
+      }
     }
   }
   return merged;
@@ -520,6 +566,242 @@ function formatFileSnapshotBlock(
     return fullBlock;
   }
 
+  const focus = resolveFocusLineRange(stats, normalized, rawLines);
+  if (focus !== undefined) {
+    const focusedBlock = formatFocusedFileExcerpt(
+      displayPath,
+      roleLabel,
+      totalLines,
+      numberLine,
+      focus,
+      maxTokens,
+      estimateText,
+    );
+    if (focusedBlock !== undefined) {
+      return focusedBlock;
+    }
+  }
+
+  return formatHeadTailFileExcerpt(
+    displayPath,
+    roleLabel,
+    totalLines,
+    numberLine,
+    fullBlock,
+    maxTokens,
+    estimateText,
+  );
+}
+
+function resolveFocusLineRange(
+  stats: TouchedFileStats,
+  normalizedFile: string,
+  rawLines: readonly string[],
+): FocusLineRange | undefined {
+  const totalLines = rawLines.length;
+  if (totalLines === 0) return undefined;
+
+  const tryEditFirst = stats.lastEditSnippetSeq >= stats.lastReadRangeSeq;
+  if (tryEditFirst) {
+    const editMatch = findEditSnippetLineRange(stats.lastEditSnippet, normalizedFile, rawLines);
+    if (editMatch !== undefined) return editMatch;
+  }
+  const readMatch = resolveReadOffsetLineRange(stats, totalLines);
+  if (readMatch !== undefined) return readMatch;
+  if (!tryEditFirst) {
+    return findEditSnippetLineRange(stats.lastEditSnippet, normalizedFile, rawLines);
+  }
+  return undefined;
+}
+
+function findEditSnippetLineRange(
+  rawSnippet: string | undefined,
+  normalizedFile: string,
+  rawLines: readonly string[],
+): FocusLineRange | undefined {
+  if (rawSnippet === undefined) return undefined;
+  const snippet = rawSnippet.replaceAll('\r\n', '\n').replace(/\n$/, '');
+  if (snippet.trim().length === 0) return undefined;
+
+  const exactPos = normalizedFile.indexOf(snippet);
+  if (exactPos >= 0) {
+    let startZero = 0;
+    for (let i = 0; i < exactPos; i++) {
+      if (normalizedFile.charCodeAt(i) === 10) startZero += 1;
+    }
+    const lineSpan = snippet.split('\n').length;
+    return {
+      startZero: Math.min(rawLines.length - 1, startZero),
+      endExclusive: Math.min(rawLines.length, startZero + Math.max(1, lineSpan)),
+    };
+  }
+
+  const candidateLines = snippet
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length >= 12)
+    .toSorted((a, b) => b.length - a.length);
+  for (const anchor of candidateLines.slice(0, 4)) {
+    const idx = rawLines.findIndex((line) => line.includes(anchor));
+    if (idx >= 0) {
+      return { startZero: idx, endExclusive: Math.min(rawLines.length, idx + 1) };
+    }
+  }
+  return undefined;
+}
+
+function resolveReadOffsetLineRange(
+  stats: TouchedFileStats,
+  totalLines: number,
+): FocusLineRange | undefined {
+  if (stats.lastReadRangeSeq < 0 || stats.lastReadOffset === undefined) return undefined;
+  if (stats.lastReadOffset > 0) {
+    const startZero = Math.min(totalLines - 1, Math.max(0, stats.lastReadOffset - 1));
+    const count = Math.min(120, Math.max(1, stats.lastReadCount ?? 80));
+    return { startZero, endExclusive: Math.min(totalLines, startZero + count) };
+  }
+  if (stats.lastReadOffset < 0) {
+    const startZero = Math.max(0, totalLines + stats.lastReadOffset);
+    const count = Math.min(120, Math.max(1, stats.lastReadCount ?? -stats.lastReadOffset));
+    return { startZero, endExclusive: Math.min(totalLines, startZero + count) };
+  }
+  return undefined;
+}
+
+function formatFocusedFileExcerpt(
+  displayPath: string,
+  roleLabel: string,
+  totalLines: number,
+  numberLine: (indexZero: number) => string,
+  focus: FocusLineRange,
+  maxTokens: number,
+  estimateText: (text: string) => number,
+): string | undefined {
+  const wrapperOverhead = estimateText(
+    `### \`${displayPath}\` (${roleLabel}, ${String(totalLines)} lines total — live disk excerpt: lines 1–80 + active region lines 400–560)\n\`\`\`text\n... [lines 81–399 (319 lines) omitted; call Read with line_offset=81 only if needed] ...\n... [lines 561–${String(totalLines)} (400 lines) omitted; call Read with line_offset=561 only if needed] ...\n\`\`\``,
+  );
+  const bodyBudget = maxTokens - wrapperOverhead;
+  if (bodyBudget < 200) return undefined;
+
+  const headBudget = Math.min(MAX_FOCUS_HEADER_TOKENS, Math.floor(bodyBudget * 0.24));
+  let headTokens = 0;
+  let headEnd = 0;
+  for (let i = 0; i < totalLines; i++) {
+    const cost = estimateText(`${numberLine(i)}\n`);
+    if (headTokens + cost > headBudget) break;
+    headTokens += cost;
+    headEnd = i + 1;
+  }
+
+  const focusBudget = Math.max(120, bodyBudget - headTokens);
+  let winStart = Math.max(0, Math.min(focus.startZero, totalLines - 1));
+  let winEnd = Math.max(winStart + 1, Math.min(focus.endExclusive, totalLines));
+  let focusTokens = 0;
+  for (let i = winStart; i < winEnd; i++) {
+    const cost = estimateText(`${numberLine(i)}\n`);
+    if (focusTokens + cost > focusBudget && i > winStart) {
+      winEnd = i;
+      break;
+    }
+    focusTokens += cost;
+  }
+
+  let canGrowUp = winStart > 0;
+  let canGrowDown = winEnd < totalLines;
+  let stepToggle = 0;
+  while ((canGrowUp || canGrowDown) && focusTokens < focusBudget) {
+    const preferDown = stepToggle % 3 !== 0;
+    stepToggle += 1;
+    if (preferDown && canGrowDown) {
+      const cost = estimateText(`${numberLine(winEnd)}\n`);
+      if (focusTokens + cost <= focusBudget) {
+        focusTokens += cost;
+        winEnd += 1;
+      } else {
+        canGrowDown = false;
+      }
+    } else if (canGrowUp) {
+      const cost = estimateText(`${numberLine(winStart - 1)}\n`);
+      if (focusTokens + cost <= focusBudget) {
+        focusTokens += cost;
+        winStart -= 1;
+      } else {
+        canGrowUp = false;
+      }
+    } else if (canGrowDown) {
+      const cost = estimateText(`${numberLine(winEnd)}\n`);
+      if (focusTokens + cost <= focusBudget) {
+        focusTokens += cost;
+        winEnd += 1;
+      } else {
+        canGrowDown = false;
+      }
+    }
+  }
+
+  const mergedWithHead = winStart <= headEnd + 3;
+  const bodyParts: string[] = [];
+  let rangeDesc: string;
+
+  if (mergedWithHead) {
+    const mergedEnd = Math.max(headEnd, winEnd);
+    for (let i = 0; i < mergedEnd; i++) {
+      bodyParts.push(numberLine(i));
+    }
+    if (mergedEnd < totalLines) {
+      const omitted = totalLines - mergedEnd;
+      bodyParts.push(
+        `... [lines ${String(mergedEnd + 1)}–${String(totalLines)} (${String(omitted)} lines) omitted; call Read with line_offset=${String(mergedEnd + 1)} only if needed] ...`,
+      );
+    }
+    rangeDesc = `lines 1–${String(mergedEnd)}`;
+  } else {
+    for (let i = 0; i < headEnd; i++) {
+      bodyParts.push(numberLine(i));
+    }
+    if (headEnd > 0) {
+      const omittedBefore = winStart - headEnd;
+      bodyParts.push(
+        `... [lines ${String(headEnd + 1)}–${String(winStart)} (${String(omittedBefore)} lines) omitted; call Read with line_offset=${String(headEnd + 1)} only if needed] ...`,
+      );
+    } else if (winStart > 0) {
+      bodyParts.push(
+        `... [lines 1–${String(winStart)} (${String(winStart)} lines) omitted; call Read with line_offset=1 only if needed] ...`,
+      );
+    }
+    for (let i = winStart; i < winEnd; i++) {
+      bodyParts.push(numberLine(i));
+    }
+    if (winEnd < totalLines) {
+      const omittedAfter = totalLines - winEnd;
+      bodyParts.push(
+        `... [lines ${String(winEnd + 1)}–${String(totalLines)} (${String(omittedAfter)} lines) omitted; call Read with line_offset=${String(winEnd + 1)} only if needed] ...`,
+      );
+    }
+    rangeDesc =
+      headEnd > 0
+        ? `lines 1–${String(headEnd)} + active region lines ${String(winStart + 1)}–${String(winEnd)}`
+        : `active region lines ${String(winStart + 1)}–${String(winEnd)}`;
+  }
+
+  const block = [
+    `### \`${displayPath}\` (${roleLabel}, ${String(totalLines)} lines total — live disk excerpt: ${rangeDesc})`,
+    '```text',
+    bodyParts.join('\n'),
+    '```',
+  ].join('\n');
+  return estimateText(block) <= maxTokens ? block : undefined;
+}
+
+function formatHeadTailFileExcerpt(
+  displayPath: string,
+  roleLabel: string,
+  totalLines: number,
+  numberLine: (indexZero: number) => string,
+  fullBlock: string,
+  maxTokens: number,
+  estimateText: (text: string) => number,
+): string | undefined {
   const wrapperOverhead = estimateText(
     `### \`${displayPath}\` (${roleLabel}, ${String(totalLines)} lines total — live disk excerpt: lines 1–999 and 1000–${String(totalLines)})\n\`\`\`text\n... [999 lines omitted; Read with line_offset if needed] ...\n\`\`\``,
   );
@@ -603,6 +885,16 @@ function nonEmptyString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function finiteInteger(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value === 0) return undefined;
+  return value;
+}
+
+function finitePositiveInteger(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) return undefined;
+  return value;
 }
 
 function compactSingleLine(value: string, maxChars: number): string {
