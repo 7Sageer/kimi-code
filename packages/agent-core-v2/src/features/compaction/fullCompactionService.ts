@@ -1018,6 +1018,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
   ): CompactionCut {
     return planCompactionCut(history, {
       maxPreservedSteps,
+      allowToolTruncation: this.consecutiveOverflowCompactions === 0,
       postCompactionBudget: this.postCompactionBudget(),
       strategy: this.strategy.retentionStrategy,
       estimateMessage: (message) => this.estimateHistoryMessage(message, keepThinking),
@@ -1054,12 +1055,33 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         ? assistantUsageTotal(latestAnchor)!
         : this.historyRequestTokens(originalHistory);
       const latestAnchorUsage = latestStepHasUsage ? assistantUsageOf(latestAnchor) : undefined;
+      const summaryAnchorUsageFor = (activeCut: CompactionCut): {
+        readonly usage: TokenUsage | undefined;
+        readonly includeOutput: boolean;
+      } => {
+        if (activeCut.preservedStepCount > 0) {
+          if (activeCut.preservedStepCount === 1) {
+            const usage =
+              latestStepHasUsage && latestAnchorUsage !== undefined && inputTotal(latestAnchorUsage) > 0
+                ? latestAnchorUsage
+                : undefined;
+            return { usage, includeOutput: false };
+          }
+          const firstPreserved = originalHistory[activeCut.compactedCount];
+          const firstPreservedUsage =
+            firstPreserved !== undefined ? assistantUsageOf(firstPreserved) : undefined;
+          const usage =
+            firstPreservedUsage !== undefined && inputTotal(firstPreservedUsage) > 0
+              ? firstPreservedUsage
+              : undefined;
+          return { usage, includeOutput: false };
+        }
+        return { usage: latestAnchorUsage, includeOutput: true };
+      };
       const measuredPrefixTokensFor = (activeCut: CompactionCut): number | undefined => {
         if (activeCut.preservedStepCount > 0) {
-          if (!latestStepHasUsage) return undefined;
-          return latestAnchorUsage !== undefined && inputTotal(latestAnchorUsage) > 0
-            ? inputTotal(latestAnchorUsage)
-            : undefined;
+          const { usage } = summaryAnchorUsageFor(activeCut);
+          return usage !== undefined ? inputTotal(usage) : undefined;
         }
         if (activeCut.anchorIndex < 0) return undefined;
         return assistantUsageTotal(originalHistory[activeCut.anchorIndex]!);
@@ -1113,9 +1135,10 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
                 profiledRequestTokens,
               )
             : profiledRequestTokens;
+        const summaryAnchor = summaryAnchorUsageFor(cut);
         const usedTokens = compactionRequestUsedTokens({
-          anchorUsage: latestAnchorUsage,
-          includeAnchorOutput: cut.preservedStepCount === 0,
+          anchorUsage: summaryAnchor.usage,
+          includeAnchorOutput: summaryAnchor.includeOutput,
           toolStubTokens: activeToolStubTokens,
           instructionTokens,
           estimatedRequestTokens: estimatedTokens,

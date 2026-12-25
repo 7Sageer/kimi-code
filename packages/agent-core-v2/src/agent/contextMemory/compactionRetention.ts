@@ -35,16 +35,19 @@ export const HEAD_TAIL_V1_RETENTION_STRATEGY_ID = 'head-tail-v1';
 export const HEAD_TAIL_V2_RETENTION_STRATEGY_ID = 'head-tail-v2';
 export const HEAD_TAIL_RETENTION_STRATEGY_ID = HEAD_TAIL_V2_RETENTION_STRATEGY_ID;
 export const POST_COMPACT_PRESERVED_TAIL_NOTE =
-  'The messages after this summary are the most recent step from before compaction, kept verbatim. The summary was written without seeing them, so something it says has not happened yet may already have happened in them.';
+  'The messages immediately after this summary are the most recent pre-compaction steps, preserved directly from the active turn. Because the summary above was written without seeing them, treat those preserved steps as newer ground truth whenever the summary claims an edit, file read, or command in them has not happened yet.';
 export const COMPACTION_TOOL_RESULT_STUB = '[Tool result omitted for compaction]';
 export const DEFAULT_MAX_PRESERVED_TAIL_STEPS = 1;
 export const MAX_PRESERVED_TAIL_STEP_TOKENS = 15_000;
+export const MAX_PRESERVED_TAIL_TOTAL_TOKENS = 30_000;
+export const MAX_TRUNCATED_PRESERVED_TOOL_TOKENS = 6_000;
 export const MAX_PRESERVED_TAIL_SUMMARY_RESERVE_TOKENS = 4_096;
 
 const MAX_PRESERVED_TAIL_BUDGET_RATIO = 0.2;
 const MAX_PRESERVED_TAIL_SUMMARY_RESERVE_RATIO = 0.25;
 const COMPACT_USER_MESSAGE_TAIL_TOKENS = COMPACT_USER_MESSAGE_MAX_TOKENS - COMPACT_USER_MESSAGE_HEAD_TOKENS;
 const MIN_TRUNCATED_INPUT_BUDGET_TOKENS = 192;
+const MIN_TRUNCATED_PRESERVED_TOOL_TOKENS = 256;
 const TRUNCATION_NOTICE_SLACK_TOKENS = 256;
 
 export interface TokenEstimate {
@@ -71,6 +74,7 @@ export function tokenEstimateFor(keepThinking?: boolean): TokenEstimate {
 
 export interface PlanCompactionCutOptions {
   readonly maxPreservedSteps?: number;
+  readonly allowToolTruncation?: boolean;
   readonly postCompactionBudget?: number;
   readonly estimateMessage?: (message: Message) => number;
   readonly hasDanglingToolCalls?: boolean;
@@ -283,9 +287,13 @@ interface SuffixRetentionSpan {
 function retainHeadTailV2(input: CompactionRetentionInput): CompactionRetentionResult {
   const prefix = input.history.slice(0, input.compactedCount);
   const preserveUsage = input.preserveAssistantUsage === true;
-  const suffix = dropLeadingToolResults(input.history.slice(input.compactedCount))
+  const preservedStepCount = Math.max(0, input.preservedStepCount ?? 0);
+  const rawSuffix = dropLeadingToolResults(input.history.slice(input.compactedCount))
     .filter((message) => message.origin?.kind !== 'injection' || message.origin.variant !== COMPACTION_CONTINUATION_VARIANT)
     .map((message) => normalizeRetainedAssistantV2(message, preserveUsage));
+  const suffix = preservedStepCount > 0
+    ? normalizePreservedLeadingStepsV2(rawSuffix, preservedStepCount, input.estimate)
+    : rawSuffix;
   const fullSuffix = prependCarriedToolDeclarations(prefix, suffix);
   const droppedCount = Math.min(Math.max(input.droppedCount ?? 0, 0), prefix.length);
   const { estimate, maxTokens } = input;
@@ -294,9 +302,9 @@ function retainHeadTailV2(input: CompactionRetentionInput): CompactionRetentionR
     : estimate.message(createCompactionContinuationMessage());
   const available = Math.max(0, maxTokens - estimate.message(input.summaryMessage) - continuationTokens);
   const fullSuffixTokens = estimate.messages(fullSuffix);
-  const preserveLeadingExchange = (input.preservedStepCount ?? 0) > 0;
+  const preserveLeadingExchange = preservedStepCount > 0;
 
-  if (droppedCount === 0 && available >= COMPACT_USER_MESSAGE_MAX_TOKENS + fullSuffixTokens) {
+  if (droppedCount === 0) {
     const selection = selectCompactionUserMessages(
       collectCompactableUserMessages(prefix),
       COMPACT_USER_MESSAGE_MAX_TOKENS,
@@ -341,7 +349,7 @@ function retainHeadTailV2(input: CompactionRetentionInput): CompactionRetentionR
     const suffixBudget = Math.max(0, remaining - elisionTokens);
     suffixSpan = fullSuffixTokens <= suffixBudget
       ? { messages: fullSuffix, usedTokens: fullSuffixTokens, verbatim: true }
-      : trimSuffixMessagesV2(suffix, suffixBudget, estimate, prefix, true);
+      : trimSuffixMessagesV2(suffix, suffixBudget, estimate, prefix, preservedStepCount);
     const userBudget = Math.max(0, remaining - elisionTokens - suffixSpan.usedTokens);
     head = takeLeadingMessages(
       laterUsers,
@@ -353,7 +361,7 @@ function retainHeadTailV2(input: CompactionRetentionInput): CompactionRetentionR
     const suffixBudget = Math.max(0, remaining - elisionTokens - head.usedTokens);
     suffixSpan = fullSuffixTokens <= suffixBudget
       ? { messages: fullSuffix, usedTokens: fullSuffixTokens, verbatim: true }
-      : trimSuffixMessagesV2(suffix, suffixBudget, estimate, prefix, false);
+      : trimSuffixMessagesV2(suffix, suffixBudget, estimate, prefix, 0);
   }
   const headMessages = firstUser === undefined ? head.messages : [firstUser, ...head.messages];
   const headUsedTokens = firstUserTokens + head.usedTokens;
@@ -577,17 +585,26 @@ function trimSuffixMessagesV2(
   budget: number,
   estimate: TokenEstimate,
   prefix: readonly ContextMessage[],
-  preserveLeadingExchange: boolean,
+  preservedLeadingSteps: number,
 ): SuffixRetentionSpan {
   const units = groupSuffixUnits(suffix, estimate.messages, true);
-  const leadingExchangeIndex = preserveLeadingExchange && units[0]?.hasAssistantOrTool === true ? 0 : -1;
+  const leadingExchangeIndices = new Set<number>();
+  if (preservedLeadingSteps > 0) {
+    let stepsSeen = 0;
+    for (let index = 0; index < units.length && stepsSeen < preservedLeadingSteps; index++) {
+      const unit = units[index]!;
+      if (unit.isRealUser) break;
+      leadingExchangeIndices.add(index);
+      if (unit.hasAssistantOrTool) stepsSeen += 1;
+    }
+  }
   const primaryUnitIndex = findPrimaryUnitIndex(units);
 
   const prioritized = new Set<number>();
   const order: number[] = [];
-  if (leadingExchangeIndex >= 0) {
-    prioritized.add(leadingExchangeIndex);
-    order.push(leadingExchangeIndex);
+  for (const leadingIdx of leadingExchangeIndices) {
+    prioritized.add(leadingIdx);
+    order.push(leadingIdx);
   }
   if (primaryUnitIndex >= 0 && !prioritized.has(primaryUnitIndex)) {
     prioritized.add(primaryUnitIndex);
@@ -616,7 +633,7 @@ function trimSuffixMessagesV2(
   for (const index of order) {
     const unit = units[index]!;
     const isPrimary = index === primaryUnitIndex;
-    const isLeadingExchange = index === leadingExchangeIndex;
+    const isLeadingExchange = leadingExchangeIndices.has(index);
     const allowance = (isPrimary || isLeadingExchange) && omittedCount === 0 ? budget : spendable;
     const nextCarriedTokens = unit.hasAssistantOrTool
       ? estimate.messages(carryPrefixToolDeclarations(prefix, materializeSelectedWith(index, unit.messages)))
@@ -635,7 +652,7 @@ function trimSuffixMessagesV2(
         usedTokens += unit.tokens;
         continue;
       }
-      const truncateBudget = leadingExchangeIndex >= 0
+      const truncateBudget = leadingExchangeIndices.size > 0
         ? Math.max(remaining, MIN_TRUNCATED_INPUT_BUDGET_TOKENS)
         : remaining;
       const truncated = truncatePendingUserMessage(unit.messages[0]!, truncateBudget, estimate);
@@ -910,6 +927,11 @@ export function isRealUserInput(message: ContextMessage): boolean {
   return message.role === 'user' && compactionUserMessageDisposition(message.origin) === 'keep';
 }
 
+interface CandidateTailStep {
+  readonly start: number;
+  readonly end: number;
+}
+
 export function planCompactionCut(
   messages: readonly ContextMessage[],
   options?: PlanCompactionCutOptions,
@@ -942,20 +964,29 @@ export function planCompactionCut(
     return buildInclusiveCompactionCut(messages, latestUsageIndex, latestUsageIndex);
   }
 
-  const maxPreservedSteps = options?.maxPreservedSteps ?? DEFAULT_MAX_PRESERVED_TAIL_STEPS;
-  if (
-    maxPreservedSteps >= 1 &&
-    canPreserveLatestStep(messages, stepStart, latestStepEnd, options)
-  ) {
-    const summaryPrefix = messages.slice(0, stepStart);
-    return {
-      anchorIndex: findLatestAssistantUsageIndex(summaryPrefix),
-      latestUsageIndex,
-      summaryPrefix,
-      toolStubs: [],
-      compactedCount: stepStart,
-      preservedStepCount: 1,
-    };
+  const maxPreservedSteps = Math.max(0, options?.maxPreservedSteps ?? DEFAULT_MAX_PRESERVED_TAIL_STEPS);
+  if (maxPreservedSteps >= 1) {
+    const candidates = collectPreservableTailSteps(messages, stepStart, latestStepEnd, maxPreservedSteps);
+    let bestCount = 0;
+    let bestStart = stepStart;
+    for (let count = 1; count <= candidates.length; count++) {
+      const selected = candidates.slice(0, count);
+      const cutStart = selected[selected.length - 1]!.start;
+      if (!canPreserveTailSteps(messages, selected, latestStepEnd, options)) break;
+      bestCount = count;
+      bestStart = cutStart;
+    }
+    if (bestCount >= 1) {
+      const summaryPrefix = messages.slice(0, bestStart);
+      return {
+        anchorIndex: findLatestAssistantUsageIndex(summaryPrefix),
+        latestUsageIndex,
+        summaryPrefix,
+        toolStubs: [],
+        compactedCount: bestStart,
+        preservedStepCount: bestCount,
+      };
+    }
   }
 
   return buildInclusiveCompactionCut(messages, stepStart, latestUsageIndex, latestStepEnd);
@@ -1017,23 +1048,72 @@ function buildInclusiveCompactionCut(
   };
 }
 
-function canPreserveLatestStep(
+function collectPreservableTailSteps(
   messages: readonly ContextMessage[],
-  stepStart: number,
-  stepEnd: number,
+  latestStart: number,
+  latestEnd: number,
+  maxSteps: number,
+): CandidateTailStep[] {
+  const latestAnchor = messages[latestStart];
+  if (latestAnchor?.role !== 'assistant' || isPartialAssistant(latestAnchor)) return [];
+  const noTrailingAssistantOrTool = messages
+    .slice(latestEnd)
+    .every((message) => message.role !== 'assistant' && message.role !== 'tool');
+  if (!noTrailingAssistantOrTool) return [];
+
+  const steps: CandidateTailStep[] = [{ start: latestStart, end: latestEnd }];
+  let cursor = latestStart;
+  while (steps.length < maxSteps && cursor > 0) {
+    let scan = cursor - 1;
+    let blockedByBoundary = false;
+    while (scan >= 0) {
+      const entry = messages[scan]!;
+      if (isRealUserInput(entry) || isCompactionSummaryMessage(entry)) {
+        blockedByBoundary = true;
+        break;
+      }
+      if (entry.role === 'assistant') break;
+      scan -= 1;
+    }
+    if (blockedByBoundary || scan < 0) break;
+    const prevAnchor = messages[scan]!;
+    if (
+      prevAnchor.role !== 'assistant' ||
+      isPartialAssistant(prevAnchor) ||
+      prevAnchor.toolCalls.length === 0
+    ) {
+      break;
+    }
+    const prevEnd = findAssistantStepEnd(messages, scan);
+    if (prevEnd > cursor || !isStepToolExchangeClosed(messages, scan, prevEnd)) break;
+    const interStepMessages = messages.slice(prevEnd, cursor);
+    const interStepClean = interStepMessages.every(
+      (entry) =>
+        !isRealUserInput(entry) &&
+        !isCompactionSummaryMessage(entry) &&
+        entry.role !== 'assistant' &&
+        entry.role !== 'tool',
+    );
+    if (!interStepClean) break;
+    steps.push({ start: scan, end: prevEnd });
+    cursor = scan;
+  }
+  return steps;
+}
+
+function canPreserveTailSteps(
+  messages: readonly ContextMessage[],
+  selectedNewestFirst: readonly CandidateTailStep[],
+  latestStepEnd: number,
   options?: PlanCompactionCutOptions,
 ): boolean {
-  const stepAnchor = messages[stepStart];
-  if (stepAnchor?.role !== 'assistant' || isPartialAssistant(stepAnchor)) return false;
-  const hasEarlierAssistant = messages
-    .slice(0, stepStart)
-    .some((message) => message.role === 'assistant' && !isPartialAssistant(message));
+  if (selectedNewestFirst.length === 0) return false;
+  const earliestStart = selectedNewestFirst[selectedNewestFirst.length - 1]!.start;
+  const prefix = messages.slice(0, earliestStart);
+  const hasEarlierAssistant = prefix.some(
+    (message) => message.role === 'assistant' && !isPartialAssistant(message),
+  );
   if (!hasEarlierAssistant) return false;
-
-  const noTrailingAssistantOrTool = messages
-    .slice(stepEnd)
-    .every((message) => message.role !== 'assistant' && message.role !== 'tool');
-  if (!noTrailingAssistantOrTool) return false;
 
   const estimateMsg = options?.estimateMessage ?? estimateTokensForMessage;
   const estimate: TokenEstimate = {
@@ -1041,34 +1121,73 @@ function canPreserveLatestStep(
     message: estimateMsg,
     messages: (entries) => sumTokens(entries, estimateMsg),
   };
+  const normalizeForSizing = (message: ContextMessage): ContextMessage =>
+    normalizeRetainedAssistantV2(message, false);
   const estimateRetained = (message: ContextMessage): number =>
-    estimateMsg(stripPrefixBoundSignatures(message));
+    estimateMsg(normalizeForSizing(message));
+
   const postBudget = options?.postCompactionBudget;
   const hasFiniteBudget = postBudget !== undefined && Number.isFinite(postBudget);
-  const stepBudget = hasFiniteBudget
+  const perStepBudget = hasFiniteBudget
     ? Math.min(MAX_PRESERVED_TAIL_STEP_TOKENS, Math.floor(postBudget * MAX_PRESERVED_TAIL_BUDGET_RATIO))
     : MAX_PRESERVED_TAIL_STEP_TOKENS;
-  if (stepBudget <= 0) return false;
+  if (perStepBudget <= 0) return false;
 
-  let stepTokens = 0;
-  for (let i = stepStart; i < stepEnd; i++) {
-    stepTokens += estimateRetained(messages[i]!);
-    if (stepTokens > stepBudget) return false;
+  const prefixUserTokens = Math.min(
+    COMPACT_USER_MESSAGE_MAX_TOKENS,
+    sumTokens(collectCompactableUserMessages(prefix), estimateMsg),
+  );
+  const unusedUserBudget =
+    selectedNewestFirst.length > 1
+      ? Math.max(0, COMPACT_USER_MESSAGE_MAX_TOKENS - prefixUserTokens)
+      : 0;
+  const rawTotalCap = Math.min(
+    MAX_PRESERVED_TAIL_TOTAL_TOKENS,
+    MAX_PRESERVED_TAIL_STEP_TOKENS + unusedUserBudget,
+  );
+  const totalStepBudget = hasFiniteBudget
+    ? Math.min(rawTotalCap, Math.floor(postBudget * MAX_PRESERVED_TAIL_BUDGET_RATIO))
+    : rawTotalCap;
+  if (totalStepBudget <= 0) return false;
+
+  const allowToolTruncation = options?.allowToolTruncation ?? true;
+  const stepsChronological = [...selectedNewestFirst].reverse();
+  let totalTokens = 0;
+  let prevEnd = earliestStart;
+  for (const step of stepsChronological) {
+    for (let i = prevEnd; i < step.start; i++) {
+      totalTokens += estimateRetained(messages[i]!);
+      if (totalTokens > totalStepBudget) return false;
+    }
+    const normalizedStep = messages.slice(step.start, step.end).map(normalizeForSizing);
+    let stepTokens = sumTokens(normalizedStep, estimateMsg);
+    if (stepTokens > MAX_PRESERVED_TAIL_STEP_TOKENS) {
+      if (!allowToolTruncation) return false;
+      const truncatedStep = tryTruncatePreservedStepTools(
+        normalizedStep,
+        MAX_PRESERVED_TAIL_STEP_TOKENS,
+        estimate,
+      );
+      if (truncatedStep === undefined) return false;
+      stepTokens = sumTokens(truncatedStep, estimateMsg);
+    }
+    if (stepTokens > perStepBudget) return false;
+    totalTokens += stepTokens;
+    if (totalTokens > totalStepBudget) return false;
+    prevEnd = step.end;
   }
-  for (let i = stepEnd; i < messages.length; i++) {
+
+  for (let i = latestStepEnd; i < messages.length; i++) {
     const trailing = messages[i]!;
     if (isDynamicToolSchemaMessage(trailing)) {
-      stepTokens += estimateRetained(trailing);
-      if (stepTokens > stepBudget) return false;
+      totalTokens += estimateRetained(trailing);
+      if (totalTokens > totalStepBudget) return false;
     }
   }
-  const carried = carryPrefixToolDeclarations(
-    messages.slice(0, stepStart),
-    messages.slice(stepStart),
-  );
+  const carried = carryPrefixToolDeclarations(prefix, messages.slice(earliestStart));
   for (const declaration of carried) {
-    stepTokens += estimateRetained(declaration);
-    if (stepTokens > stepBudget) return false;
+    totalTokens += estimateRetained(declaration);
+    if (totalTokens > totalStepBudget) return false;
   }
 
   if (!hasFiniteBudget) return true;
@@ -1085,13 +1204,156 @@ function canPreserveLatestStep(
   const reservedBudget = Math.max(0, postBudget - summaryReserve) + estimate.message(placeholderSummary);
   const { retained, messages: retainedMessages } = retainCompactionMessages({
     history: messages,
-    compactedCount: stepStart,
-    preservedStepCount: 1,
+    compactedCount: earliestStart,
+    preservedStepCount: selectedNewestFirst.length,
     summaryMessage: placeholderSummary,
     maxTokens: reservedBudget,
     estimate,
   }, options?.strategy ?? defaultCompactionRetention);
   return retained.suffixVerbatim === true && estimate.messages(retainedMessages) <= reservedBudget;
+}
+
+function normalizePreservedLeadingStepsV2(
+  suffix: readonly ContextMessage[],
+  preservedStepCount: number,
+  estimate: TokenEstimate,
+): ContextMessage[] {
+  if (preservedStepCount <= 0 || suffix.length === 0) return [...suffix];
+  const result: ContextMessage[] = [];
+  let index = 0;
+  let stepsProcessed = 0;
+  while (index < suffix.length && stepsProcessed < preservedStepCount) {
+    const current = suffix[index]!;
+    if (isRealUserInput(current)) break;
+    if (current.role !== 'assistant') {
+      result.push(current);
+      index += 1;
+      continue;
+    }
+    const stepEnd = findAssistantStepEnd(suffix, index);
+    const stepMessages = suffix.slice(index, stepEnd);
+    const sizingMessages = stepMessages.map((entry) =>
+      entry.role === 'assistant' && entry.usage !== undefined
+        ? normalizeRetainedAssistantV2(entry, false)
+        : entry,
+    );
+    const rawStepTokens = sumTokens(sizingMessages, estimate.message);
+    if (rawStepTokens <= MAX_PRESERVED_TAIL_STEP_TOKENS) {
+      result.push(...stepMessages);
+    } else {
+      const truncated = tryTruncatePreservedStepTools(
+        stepMessages,
+        MAX_PRESERVED_TAIL_STEP_TOKENS,
+        estimate,
+        sizingMessages,
+      );
+      result.push(...(truncated ?? stepMessages));
+    }
+    stepsProcessed += 1;
+    index = stepEnd;
+  }
+  if (index < suffix.length) {
+    result.push(...suffix.slice(index));
+  }
+  return result;
+}
+
+function tryTruncatePreservedStepTools(
+  stepMessages: readonly ContextMessage[],
+  stepBudget: number,
+  estimate: TokenEstimate,
+  sizingMessages: readonly ContextMessage[] = stepMessages,
+): ContextMessage[] | undefined {
+  let nonToolTokens = 0;
+  const toolIndices: number[] = [];
+  const toolTokenCounts: number[] = [];
+  for (let i = 0; i < stepMessages.length; i++) {
+    const msg = stepMessages[i]!;
+    const tokens = estimate.message(sizingMessages[i]!);
+    if (msg.role === 'tool') {
+      toolIndices.push(i);
+      toolTokenCounts.push(tokens);
+    } else {
+      nonToolTokens += tokens;
+    }
+  }
+  if (toolIndices.length === 0 || nonToolTokens >= stepBudget) return undefined;
+  const availableForTools = stepBudget - nonToolTokens;
+  const fairShare = Math.min(
+    MAX_TRUNCATED_PRESERVED_TOOL_TOKENS,
+    Math.floor(availableForTools / toolIndices.length),
+  );
+  let smallToolTokens = 0;
+  const bigToolPositions: number[] = [];
+  for (let t = 0; t < toolIndices.length; t++) {
+    if (toolTokenCounts[t]! <= fairShare) {
+      smallToolTokens += toolTokenCounts[t]!;
+    } else {
+      bigToolPositions.push(t);
+    }
+  }
+  if (bigToolPositions.length === 0) return undefined;
+  const perBigToolBudget = Math.min(
+    MAX_TRUNCATED_PRESERVED_TOOL_TOKENS,
+    Math.floor((availableForTools - smallToolTokens) / bigToolPositions.length),
+  );
+  if (perBigToolBudget < MIN_TRUNCATED_PRESERVED_TOOL_TOKENS) return undefined;
+
+  const updated = [...stepMessages];
+  const updatedSizing = [...sizingMessages];
+  for (const pos of bigToolPositions) {
+    const idx = toolIndices[pos]!;
+    const truncated = truncatePreservedToolMessage(stepMessages[idx]!, perBigToolBudget, estimate);
+    if (truncated === undefined) return undefined;
+    updated[idx] = truncated;
+    updatedSizing[idx] = truncated;
+  }
+  return sumTokens(updatedSizing, estimate.message) <= stepBudget ? updated : undefined;
+}
+
+function truncatePreservedToolMessage(
+  message: ContextMessage,
+  maxTokens: number,
+  estimate: TokenEstimate,
+): ContextMessage | undefined {
+  if (message.role !== 'tool' || maxTokens < MIN_TRUNCATED_PRESERVED_TOOL_TOKENS) return undefined;
+  const fullText = extractText(message.content);
+  const mediaPlaceholders: ContentPart[] = message.content
+    .filter((part) => isMediaPart(part))
+    .map((part): ContentPart => ({ type: 'text', text: mediaPlaceholderText(mediaKindOfPart(part), 'budget') }));
+  if (fullText.length === 0) {
+    const fixedOnly: ContextMessage = { ...message, content: mediaPlaceholders };
+    return estimate.message(fixedOnly) <= maxTokens ? fixedOnly : undefined;
+  }
+  const sampleNotice = buildTruncatedPreservedToolNotice(0, fullText.length);
+  const envelope = mediaPlaceholders.length === 0 ? USER_TOOL_MESSAGE_ENVELOPE_TOKENS : 0;
+  const overhead =
+    estimate.messages([{ ...message, content: [...mediaPlaceholders, { type: 'text', text: sampleNotice }] }]) +
+    envelope;
+  const textBudget = maxTokens - overhead;
+  if (textBudget <= 0) return undefined;
+
+  const buildCandidate = (budget: number): ContextMessage => {
+    const head = truncateTextToTokens(fullText, Math.ceil(budget / 2));
+    const tail = truncateTextToTokens(fullText.slice(head.length), Math.floor(budget / 2), true);
+    const omittedChars = fullText.length - head.length - tail.length;
+    const omittedTokens = Math.max(0, estimate.text(fullText) - estimate.text(head) - estimate.text(tail));
+    const text = `${head}\n${buildTruncatedPreservedToolNotice(omittedTokens, omittedChars)}\n${tail}`;
+    return { ...message, content: [...mediaPlaceholders, { type: 'text', text }] };
+  };
+
+  let candidate = buildCandidate(textBudget);
+  const candidateTokens = estimate.message(candidate);
+  if (candidateTokens > maxTokens) {
+    const adjustedBudget = textBudget - (candidateTokens - maxTokens) - 1;
+    if (adjustedBudget <= 0) return undefined;
+    candidate = buildCandidate(adjustedBudget);
+  }
+  return estimate.message(candidate) <= maxTokens ? candidate : undefined;
+}
+
+function buildTruncatedPreservedToolNotice(omittedTokens: number, omittedChars: number): string {
+  return `[... ~${String(omittedTokens)} tokens (${String(omittedChars)} chars) omitted from middle of tool output during compaction; inspect disk or event log only if exact omitted lines are needed ...]`;
 }
 
 function findAssistantStepEnd(messages: readonly ContextMessage[], stepStart: number): number {

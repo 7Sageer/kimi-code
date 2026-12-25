@@ -1361,6 +1361,53 @@ describe('Agent context', () => {
       expect(tight.messages.some((m) => m.role === 'assistant')).toBe(true);
       expect(tight.messages.some((m) => textOf(m).includes('pending question'))).toBe(true);
     });
+
+    it('preserves the latest step skeleton by deterministically truncating oversized tool results and replays identically', () => {
+      const hugeToolText = `BUILD_HEAD_ANCHOR\n${'line of compiler output\n'.repeat(4_500)}BUILD_TAIL_ERROR_ANCHOR`;
+      const stepAssistant: ContextMessage = {
+        role: 'assistant',
+        content: [{ type: 'think', think: 'Running test suite after patching parser.' }],
+        toolCalls: [{ type: 'function', id: 'call_bash_huge', name: 'Bash', arguments: '{"command":"cargo test"}' }],
+        usage: { inputOther: 160_000, output: 180, inputCacheRead: 0, inputCacheCreation: 0 },
+      };
+      const stepHugeTool: ContextMessage = {
+        role: 'tool',
+        toolCallId: 'call_bash_huge',
+        content: [{ type: 'text', text: hugeToolText }],
+      };
+      const history: ContextMessage[] = [...prefix, stepAssistant, stepHugeTool];
+
+      expect(planCompactionCut(history, { allowToolTruncation: false }).preservedStepCount).toBe(0);
+      const cut = planCompactionCut(history);
+      expect(cut.preservedStepCount).toBe(1);
+      expect(cut.compactedCount).toBe(prefix.length);
+
+      const contextSummary = buildCompactionSummaryText('Earlier exploration.', { hasPreservedTail: true });
+      const live = buildContextCompactionShape(history, {
+        summary: 'Earlier exploration.',
+        contextSummary,
+        compactedCount: cut.compactedCount,
+        preservedStepCount: cut.preservedStepCount,
+        tokensBefore: 160_180,
+        postCompactionBudget: 120_000,
+        protectedTailStart: history.length,
+        retentionStrategy: HEAD_TAIL_RETENTION_STRATEGY_ID,
+      });
+
+      const retainedAssistant = live.messages.find((m) => m.role === 'assistant');
+      expect(retainedAssistant).toMatchObject({
+        role: 'assistant',
+        toolCalls: [{ id: 'call_bash_huge', name: 'Bash', arguments: '{"command":"cargo test"}' }],
+      });
+      const retainedTool = live.messages.find((m) => m.role === 'tool');
+      expect(retainedTool).toBeDefined();
+      const retainedToolText = textOf(retainedTool!);
+      expect(retainedToolText).toContain('BUILD_HEAD_ANCHOR');
+      expect(retainedToolText).toContain('BUILD_TAIL_ERROR_ANCHOR');
+      expect(retainedToolText).toContain('omitted from middle of tool output during compaction');
+      expect(estimateMessageTokens(retainedTool!)).toBeLessThanOrEqual(6_100);
+      expect(replay(history, live)).toEqual(live.messages);
+    });
   });
 
   describe('compaction handoff replaying dev records with anchorInputTokens', () => {
