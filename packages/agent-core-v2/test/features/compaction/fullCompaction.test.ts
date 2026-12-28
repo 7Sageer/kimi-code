@@ -6134,7 +6134,6 @@ describe('FullCompaction default-threshold invariants', () => {
     await ctx.rpc.prompt({ input: [{ type: 'text', text: 'run cargo test' }] });
     await ctx.untilTurnEnd();
 
-    // Now trigger manual compaction right after a step whose tool result exceeded 15k tokens:
     ctx.appendUserMessage([{ type: 'text', text: 'run build again before compacting' }]);
     appendContext(
       ctx.context,
@@ -6287,6 +6286,52 @@ describe('FullCompaction degenerate summary validation and recovery', () => {
       { role: 'user', text: 'recent user two' },
       { role: 'assistant', text: 'recent assistant two' },
     ]);
+    await ctx.expectResumeMatches();
+  });
+
+  it('accepts a complete multi-paragraph summary on stop without a closing </summary> tag on the first attempt and salvages short unclosed stop summaries after retry', async () => {
+    const ctx = await openTestAgent({ model: model() });
+    ctx.configure({
+      provider: CATALOGUED_PROVIDER,
+      modelCapabilities: CATALOGUED_MODEL_CAPABILITIES,
+      tools: ['Read'],
+    });
+    await ctx.restorePersisted();
+
+    model().script(withUsage({ input: 10_000, output: 80 }, say('initial reply')));
+    await ctx.rpc.prompt({ input: [{ type: 'text', text: 'initial question' }] });
+    await ctx.untilTurnEnd();
+
+    const longBody = `## Goal\n${'Detailed verified engineering handoff paragraph with file paths and symbols. '.repeat(8)}\n## Next Action\nRun cargo test on crate-core.`;
+    model().lane('compaction').script(say(`<summary>\n${longBody}`));
+    const firstCompacted = ctx.once('compaction.completed');
+    await ctx.rpc.beginCompaction({});
+    await firstCompacted;
+
+    expect(model().requests('compaction')).toHaveLength(1);
+    const firstEntry = ctx.context.history().find((entry) => entry.origin?.kind === 'compaction_summary');
+    const firstText = firstEntry?.content.map((part) => (part.type === 'text' ? part.text : '')).join('') ?? '';
+    expect(firstText).toContain('Run cargo test on crate-core.');
+    expect(firstText).not.toContain('<summary>');
+
+    model().script(withUsage({ input: 12_000, output: 80 }, say('second turn reply')));
+    await ctx.rpc.prompt({ input: [{ type: 'text', text: 'second question' }] });
+    await ctx.untilTurnEnd();
+
+    model().lane('compaction').script(
+      say('<summary>\nShort unclosed attempt one.'),
+      say('<summary>\nShort salvaged summary on retry stop without closing tag.'),
+    );
+    const secondCompacted = ctx.once('compaction.completed');
+    await ctx.rpc.beginCompaction({});
+    await secondCompacted;
+
+    expect(model().requests('compaction')).toHaveLength(3);
+    const secondEntry = ctx.context.history().find((entry) => entry.origin?.kind === 'compaction_summary');
+    const secondText = secondEntry?.content.map((part) => (part.type === 'text' ? part.text : '')).join('') ?? '';
+    expect(secondText).toContain('Short salvaged summary on retry stop without closing tag.');
+    expect(secondText).not.toContain('<summary>');
+    expect(model().promptCacheProblems()).toEqual([]);
     await ctx.expectResumeMatches();
   });
 });
