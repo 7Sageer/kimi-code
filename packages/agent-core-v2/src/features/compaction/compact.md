@@ -29,28 +29,20 @@ request. Treat omitted tool results as unknown. In your own words, preserve:
   environment and tooling limits), keeping decisions you have already settled
   (what you chose and why) separate from questions still open, so you neither
   silently reopen a closed choice nor treat an undecided point as decided.
-- What has actually been done across the conversation (including earlier
-  completed requests and any prior summary above), at high fidelity: keep the
-  exact commands that were run, the exact file paths touched, and whether each
-  succeeded or failed — and the results themselves, not just the commands: the
-  concrete values returned, the key lines or error text, the schema or signature
-  a lookup revealed, since re-running to recover them may be slow or impossible.
+- What you did and learned across the conversation, including earlier
+  completed requests and any prior summary above. Preserve findings from
+  earlier investigations even when they are unrelated to the current subtask.
+  Prioritize concrete findings over the sequence of commands you ran. Keep
+  exact values, file paths, key lines, error text, schemas, and signatures.
+  Include exact commands and their outcomes when needed to verify or resume work.
   Keep only the final working version of any code; drop intermediate attempts
   and already-resolved errors.
 - What you still don't know: context the next step depends on that this
   conversation never established — files or paths referenced but not yet read,
   schemas or APIs assumed but unseen, questions the user has not answered. Name
   these gaps so the next turn goes and checks them instead of assuming.
-- The forward plan — and this is the moment to invest in it. Right now you
-  hold more context on this task than you ever will again; the next turn
-  resumes with less, so the plan you commit here is the one it will follow.
-  Give the exact next command or tool call, but don't stop at the next step:
-  set out the remaining sequence to finish, the decisions you have already
-  made for those upcoming steps (so the next turn doesn't reopen them), the
-  obstacles or edge cases you can already foresee and how you mean to handle
-  them, and any work you can commit to now — the exact patch or query you
-  already know you will produce. Anything you settle here is one less thing the
-  next turn must rediscover.
+- The immediate next step, if any, and any plan already agreed on. Avoid
+  speculating about future implementation details.
 
 This conversation's event log stays on disk and a recovery pointer is appended below this summary automatically, so you need not reproduce long outputs verbatim — keep exact identifiers, key values and error lines, and name anything the next turn should look up.
 
